@@ -80,7 +80,7 @@ def analyze_target(
                 raise
             # Keep the top-5 we already have instead of losing the whole check.
             log.warning("Search page %s failed for target id=%s: %s", page, target.id, error)
-            page_error = str(error)
+            page_error = f"страница {page} не загрузилась ({error})"
             break
         pages_checked = page
         if not products:
@@ -106,6 +106,10 @@ def analyze_target(
         if own_item is not None and len(top_items) >= top_limit:
             break
 
+    partial_reason = getattr(client, "partial_reason", None)
+    if not page_error and callable(partial_reason):
+        page_error = partial_reason(query)
+
     search_scope = f"за {pages_checked} стр. выдачи"
     scope_formatter = getattr(client, "not_found_scope", None)
     if callable(scope_formatter):
@@ -113,8 +117,8 @@ def analyze_target(
     incomplete = bool(page_error) and own_item is None
     if incomplete:
         warnings.append(
-            f"Выдача проверена не полностью: страница {pages_checked + 1} не загрузилась "
-            f"({page_error}). Позиция не определена и в историю не записана."
+            f"Выдача проверена не полностью: {page_error}. "
+            "Позиция не определена и в историю не записана."
         )
     elif own_item is None:
         warnings.append(f"Своя карточка не найдена {search_scope}.")

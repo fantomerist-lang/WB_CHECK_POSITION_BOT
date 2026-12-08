@@ -27,7 +27,7 @@ CAPTCHA_RETRIES = 2
 
 
 APIFY_YANDEX_ENDPOINT = (
-    "https://api.apify.com/v2/actors/zen-studio~yandex-market-scraper-parser/"
+    "https://api.apify.com/v2/actors/dami_studio~yandex-market-scraper/"
     "run-sync-get-dataset-items"
 )
 
@@ -82,6 +82,7 @@ class YandexMarketClient:
         self._seller_cache: dict[int, str] = {}
         self._apify_cache: dict[str, list[SearchResultItem]] = {}
         self._html_cache: dict[tuple[str, int], list[SearchResultItem]] = {}
+        self._partial_reasons: dict[str, str] = {}
         self._operation_deadline: float | None = None
 
     def start_operation(self, timeout_seconds: float) -> None:
@@ -123,18 +124,40 @@ class YandexMarketClient:
         if query_key in self._apify_cache:
             return self._apify_cache[query_key]
 
-        payload = self._post_apify_json(
-            {
+        payload = self._post_apify_json(self._apify_request_body(query))
+        codes = [apify_diagnostic_code(row) for row in payload]
+        items = parse_apify_search_items([row for row, code in zip(payload, codes) if not code])
+        failures = ", ".join(dict.fromkeys(code for code in codes if code and code != "NO_RESULTS"))
+        # An empty or blocked run must not be stored as "card not found".
+        if not items and (failures or "NO_RESULTS" not in codes):
+            raise YandexMarketError(f"Apify не получил выдачу: {failures or 'ни одного товара в ответе'}")
+        if failures and len(items) < self.apify_max_items:
+            self._partial_reasons[query_key] = failures
+        self._apify_cache[query_key] = items
+        return items
+
+    def _apify_request_body(self, query: str) -> dict[str, Any]:
+        if "zen-studio" in self.apify_api_url.lower():
+            return {
                 "query": query,
                 "maxItems": self.apify_max_items,
                 "enrichProducts": self.apify_enrich_products,
                 "includeReviews": False,
                 "region": str(self.region_id),
             }
-        )
-        items = parse_apify_search_items(payload)
-        self._apify_cache[query_key] = items
-        return items
+        # dami_studio has no region option. maxItems here is what limits the cost:
+        # one query per run keeps the cap per query.
+        return {
+            "searchQueries": [query],
+            "maxItems": self.apify_max_items,
+            "sortBy": "relevance",
+            "proxyConfiguration": {"useApifyProxy": True},
+        }
+
+    def partial_reason(self, query: str) -> str:
+        """Why the last Apify answer for this query is shorter than requested, if it is."""
+        reason = self._partial_reasons.get(normalize_query(query), "")
+        return f"Apify остановился раньше времени ({reason})" if reason else ""
 
     def _post_apify_json(self, body: dict[str, Any]) -> list[dict[str, Any]]:
         params = urllib.parse.urlencode(
@@ -280,6 +303,14 @@ class YandexMarketClient:
         time.sleep(seconds)
 
 
+def apify_diagnostic_code(row: dict[str, Any]) -> str:
+    """Error code of a service row (not a product); empty for product rows."""
+    code = str(row.get("errorCode") or "").strip()
+    if code:
+        return code
+    return "UNEXPECTED_ERROR" if row.get("ok") is False else ""
+
+
 def parse_apify_search_items(rows: list[dict[str, Any]]) -> list[SearchResultItem]:
     positioned: list[tuple[int, int, SearchResultItem]] = []
     seen: set[str] = set()
@@ -291,22 +322,25 @@ def parse_apify_search_items(rows: list[dict[str, Any]]) -> list[SearchResultIte
             "marketSku",
             "sku",
             "modelId",
+            "productId",
         )
         url = first_text(row, "productUrl", "canonicalUrl", "url")
         url_id = yandex_id_from_url(url)
-        if url_id and url_id not in id_candidates:
-            id_candidates.insert(0, url_id)
-        if not id_candidates:
+        if url_id:
+            id_candidates = [url_id, *(value for value in id_candidates if value != url_id)]
+        # A card with an unfamiliar URL still occupies its place in the results.
+        if not id_candidates and not url:
             continue
 
-        external_id = id_candidates[0]
+        external_id = id_candidates[0] if id_candidates else ""
         identity = external_id or url
         if identity in seen:
             continue
         seen.add(identity)
 
         seller = first_dict(row, "seller", "shop", "business", "merchant")
-        price = parse_market_price(row.get("price"), allow_micro_units=True)
+        sale_price = parse_market_price(row.get("price"), allow_scaled_units=True)
+        old_price = parse_market_price(row.get("oldPrice"), allow_scaled_units=True)
         position = first_int(row, "searchPosition", "position") or index + 1
         item = SearchResultItem(
             rank=position,
@@ -316,15 +350,15 @@ def parse_apify_search_items(rows: list[dict[str, Any]]) -> list[SearchResultIte
             name=first_text(row, "title", "name", "modelName"),
             brand=first_text(row, "brand"),
             supplier_id=(
-                first_int(row, "businessId", "shopId", "supplierId", "vendorId")
+                first_int(row, "businessId", "shopId", "supplierId", "vendorId", "sellerId")
                 or first_int(seller, "id", "businessId", "shopId")
             ),
             supplier_name=(
                 first_text(row, "sellerName", "shopName", "supplierName", "businessName", "merchantName")
                 or first_text(seller, "name", "businessName", "shopName")
             ),
-            price=price,
-            sale_price=price,
+            price=old_price or sale_price,
+            sale_price=sale_price,
             rating=parse_float(row.get("rating")),
             feedbacks=first_int(row, "reviewCount", "ratingCount"),
             url=url or f"https://market.yandex.ru/card/-/{external_id}",
@@ -398,7 +432,7 @@ def parse_yandex_search_html(raw: str) -> list[SearchResultItem]:
                 if supplier_name:
                     break
 
-        price = parse_market_price(item.get("price"), allow_micro_units=True)
+        price = parse_market_price(item.get("price"), allow_scaled_units=True)
         url = find_product_url(text, external_id, offer_id)
         parsed.append(
             SearchResultItem(
@@ -595,16 +629,17 @@ def find_product_url(text: str, external_id: str, offer_id: str) -> str:
     return "https://market.yandex.ru/"
 
 
-# pendingCartItem (and possibly the Apify actor) reports rubles * 1_000_000.
-MICRO_UNITS = 1_000_000
-MICRO_UNITS_THRESHOLD = 100_000_000
+# pendingCartItem reports rubles * 10_000_000 (30390000000 is 3 039 ₽). The
+# threshold is 10 ₽ in those units and far above any real price in rubles.
+SCALED_PRICE_DIVISOR = 10_000_000
+SCALED_PRICE_THRESHOLD = 100_000_000
 
 
-def parse_market_price(raw: Any, allow_micro_units: bool = False) -> float | None:
+def parse_market_price(raw: Any, allow_scaled_units: bool = False) -> float | None:
     """Return a price in rubles from a number, a "10 470 ₽" string or a price dict."""
     if isinstance(raw, dict):
         for key in ("value", "current", "discount", "price", "amount"):
-            parsed = parse_market_price(raw.get(key), allow_micro_units)
+            parsed = parse_market_price(raw.get(key), allow_scaled_units)
             if parsed is not None:
                 return parsed
         return None
@@ -618,9 +653,8 @@ def parse_market_price(raw: Any, allow_micro_units: bool = False) -> float | Non
         return None
     if not math.isfinite(value) or value <= 0:
         return None
-    # A whole number of kopecks expressed in micro-units is a multiple of 10 000.
-    if allow_micro_units and value >= MICRO_UNITS_THRESHOLD and value % 10_000 == 0:
-        value /= MICRO_UNITS
+    if allow_scaled_units and value >= SCALED_PRICE_THRESHOLD:
+        value /= SCALED_PRICE_DIVISOR
     return value
 
 

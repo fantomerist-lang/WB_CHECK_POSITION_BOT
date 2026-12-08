@@ -159,7 +159,7 @@ def get_config(require_telegram: bool = True) -> Config:
         ym_max_search_pages=ym_max_search_pages,
         ym_apify_api_url=os.getenv(
             "YM_APIFY_API_URL",
-            "https://api.apify.com/v2/actors/zen-studio~yandex-market-scraper-parser/"
+            "https://api.apify.com/v2/actors/dami_studio~yandex-market-scraper/"
             "run-sync-get-dataset-items",
         ).strip(),
         ym_apify_max_items=_int_env("YM_APIFY_MAX_ITEMS", 50, minimum=1),

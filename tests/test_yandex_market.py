@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 import sqlite3
 import os
@@ -27,6 +28,7 @@ from wb_position_bot.db import (
 from wb_position_bot.models import ProductTarget
 from wb_position_bot.target_parser import extract_yandex_product_id, parse_add_args
 from wb_position_bot.yandex_market import (
+    APIFY_YANDEX_ENDPOINT,
     YandexMarketClient,
     YandexMarketError,
     extract_offer_to_osku,
@@ -121,18 +123,23 @@ CAPTCHA_HTML = "<html><div class='smart-captcha'></div></html>"
 
 
 class YandexPriceTest(unittest.TestCase):
-    def test_micro_units_from_pending_cart_item(self):
-        html = '{"pendingCartItem":{"skuId":"1","offerId":"a","price":10470000000}}'
+    def test_scaled_price_from_pending_cart_item(self):
+        html = '{"pendingCartItem":{"skuId":"103577910618","offerId":"a","price":30390000000}}'
 
-        self.assertEqual(parse_yandex_search_html(html)[0].price, 10470.0)
-        self.assertEqual(parse_market_price(6330000000, allow_micro_units=True), 6330.0)
-        self.assertEqual(parse_market_price("30000000000", allow_micro_units=True), 30000.0)
-        self.assertEqual(parse_market_price(4545, allow_micro_units=True), 4545.0)
+        self.assertEqual(parse_yandex_search_html(html)[0].price, 3039.0)
+        self.assertEqual(parse_market_price(6330000000, allow_scaled_units=True), 633.0)
+        self.assertEqual(parse_market_price("10470000000", allow_scaled_units=True), 1047.0)
+        self.assertEqual(parse_market_price(100_000_000, allow_scaled_units=True), 10.0)
+
+    def test_ordinary_rubles_are_not_scaled(self):
+        for value in (10, 4545, 99_999_999):
+            self.assertEqual(parse_market_price(value, allow_scaled_units=True), float(value))
+        self.assertEqual(parse_market_price(30390000000), 30390000000.0)
 
     def test_apify_prices_in_both_formats(self):
         rows = [{"oskuId": 1, "price": 8820000000}, {"oskuId": 2, "price": "10\u00a0470 ₽"}]
 
-        self.assertEqual([item.price for item in parse_apify_search_items(rows)], [8820.0, 10470.0])
+        self.assertEqual([item.price for item in parse_apify_search_items(rows)], [882.0, 10470.0])
 
     def test_strings_and_dictionaries(self):
         self.assertEqual(parse_market_price("10 470 ₽"), 10470.0)
@@ -214,6 +221,140 @@ class YandexDirectClientTest(unittest.TestCase):
         self.assertTrue(analysis.incomplete)
         self.assertEqual(len(analysis.top_items), 2)
         self.assertIsNone(analysis.own_position)
+
+
+DAMI_ROW = {
+    "name": 'Программа "1С: Розница 8. Базовая версия. Электронная поставка"',
+    "price": 1115,
+    "oldPrice": 3500,
+    "discountPercent": 68,
+    "currency": "RUB",
+    "sellerName": None,
+    "rating": 5,
+    "ratingCount": 12,
+    "inStock": True,
+    "brand": None,
+    "url": "https://market.yandex.ru/card/1s-roznitsa-8-bazovaya-versiya-elektronnaya-postavka/4641538586",
+    "imageUrl": "https://...",
+}
+DAMI_SECOND_ROW = {
+    "name": "Вторая программа",
+    "price": 633,
+    "oldPrice": None,
+    "sellerName": None,
+    "brand": None,
+    "url": "https://market.yandex.ru/card/vtoraya/103201447948?do-waremd5=x",
+}
+
+
+class _ApifyOpener:
+    def __init__(self, rows):
+        self.rows = rows
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append(request)
+        return _Response(json.dumps(self.rows, ensure_ascii=False))
+
+
+def apify_client(rows, **extra):
+    client = YandexMarketClient(apify_api_token="token", apify_max_items=15, **extra)
+    client.apify_opener = _ApifyOpener(rows)
+    return client
+
+
+def ym_target(external_id: str) -> ProductTarget:
+    return ProductTarget(marketplace="ym", external_id=external_id, search_query="1с розница")
+
+
+class DamiStudioActorTest(unittest.TestCase):
+    def test_is_the_default_actor(self):
+        with patch.dict(os.environ, {}, clear=True), patch("wb_position_bot.config.load_dotenv"):
+            config = get_config(require_telegram=False)
+
+        self.assertIn("/dami_studio~yandex-market-scraper/", config.ym_apify_api_url)
+        self.assertEqual(config.ym_apify_api_url, APIFY_YANDEX_ENDPOINT)
+
+    def test_request_body_and_cost_limits(self):
+        client = apify_client([DAMI_ROW])
+
+        client.search("1с розница")
+
+        request = client.apify_opener.requests[0]
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "searchQueries": ["1с розница"],
+                "maxItems": 15,
+                "sortBy": "relevance",
+                "proxyConfiguration": {"useApifyProxy": True},
+            },
+        )
+        self.assertIn("maxChargedDatasetItems=15", request.full_url)
+        self.assertIn("timeout=240", request.full_url)
+
+    def test_zen_studio_url_keeps_the_old_body(self):
+        url = "https://api.apify.com/v2/actors/zen-studio~yandex-market-scraper-parser/run-sync-get-dataset-items"
+        client = apify_client([DAMI_ROW], apify_api_url=url, region_id=213)
+
+        client.search("1с розница")
+
+        self.assertEqual(
+            json.loads(client.apify_opener.requests[0].data),
+            {
+                "query": "1с розница",
+                "maxItems": 15,
+                "enrichProducts": True,
+                "includeReviews": False,
+                "region": "213",
+            },
+        )
+
+    def test_parses_real_response(self):
+        first, second = parse_apify_search_items([DAMI_ROW, DAMI_SECOND_ROW])
+
+        self.assertEqual(first.external_id, "4641538586")
+        self.assertEqual((first.sale_price, first.price), (1115.0, 3500.0))
+        self.assertEqual((first.rating, first.feedbacks), (5.0, 12))
+        self.assertEqual((first.supplier_name, first.brand), ("", ""))
+        self.assertEqual((second.external_id, second.sale_price, second.price), ("103201447948", 633.0, 633.0))
+        self.assertEqual([first.rank, second.rank], [1, 2])
+
+    def test_url_id_wins_and_other_ids_still_match(self):
+        row = dict(DAMI_ROW, sku="900", productId=800, sellerId=77)
+
+        item = parse_apify_search_items([row])[0]
+
+        self.assertEqual(item.external_id, "4641538586")
+        self.assertEqual(item.alternate_ids, ("900", "800"))
+        self.assertEqual(item.supplier_id, 77)
+
+    def test_finds_position_by_card_id(self):
+        client = apify_client([DAMI_ROW, DAMI_SECOND_ROW])
+
+        analysis = analyze_target(ym_target("103201447948"), client, max_pages=1)
+
+        self.assertEqual(analysis.own_position, 2)
+        self.assertFalse(analysis.incomplete)
+
+    def test_blocked_or_empty_run_is_an_error_not_a_missing_card(self):
+        for rows in ([{"errorCode": "FETCH_FAILED"}], [{"ok": False}], []):
+            with self.assertRaises(YandexMarketError):
+                apify_client(rows).search("1с розница")
+
+    def test_no_results_is_an_honest_empty_answer(self):
+        self.assertEqual(apify_client([{"errorCode": "NO_RESULTS"}]).search("1с розница"), [])
+
+    def test_run_stopped_early_does_not_record_a_missing_card(self):
+        client = apify_client([DAMI_ROW, {"errorCode": "TIME_LIMIT"}])
+
+        missing = analyze_target(ym_target("1"), client, max_pages=1)
+        found = analyze_target(ym_target("4641538586"), client, max_pages=1)
+
+        self.assertTrue(missing.incomplete)
+        self.assertEqual(len(missing.top_items), 1)
+        self.assertFalse(found.incomplete)
+        self.assertEqual(found.own_position, 1)
 
 
 class YandexMarketTest(unittest.TestCase):

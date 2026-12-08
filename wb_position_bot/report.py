@@ -27,7 +27,7 @@ def item_line(item: SearchResultItem) -> str:
 def position_text(analysis: PositionAnalysis) -> str:
     if analysis.own_position is None:
         if analysis.incomplete:
-            return f"не определена (проверено только {analysis.pages_checked} стр.)"
+            return "не определена (выдача проверена не полностью)"
         if analysis.search_scope:
             return f"не найдена {analysis.search_scope}"
         return f"не найдена за {analysis.pages_checked} стр."
