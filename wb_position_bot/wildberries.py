@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .models import SearchResultItem
+from .models import SearchResultItem, normalize_query
 
 
 class WildberriesError(RuntimeError):
@@ -101,11 +101,21 @@ class WildberriesClient:
         self.opener = build_opener(proxy_url, self.cookie_jar, proxy_insecure_ssl, proxy_auth_token)
         self.reef_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._reef_total_pages: dict[str, int] = {}
+        # One client lives for one report run, so identical queries are requested once.
+        self._reef_cache: dict[tuple[str, int], list[SearchResultItem]] = {}
+        self._direct_cache: dict[tuple[str, int], list[SearchResultItem]] = {}
+        self._preferred_endpoint = ""
         self._warmed_up = False
 
     def search(self, query: str, page: int = 1) -> list[SearchResultItem]:
         if self.reef_api_key:
             return self._search_reef(query, page)
+        cache_key = (normalize_query(query), page)
+        if cache_key not in self._direct_cache:
+            self._direct_cache[cache_key] = self._search_direct(query, page)
+        return self._direct_cache[cache_key]
+
+    def _search_direct(self, query: str, page: int) -> list[SearchResultItem]:
         self._warm_up()
         params = {
             "ab_testing": "false",
@@ -123,13 +133,19 @@ class WildberriesClient:
         }
         last_error: Exception | None = None
         saw_empty_response = False
-        for endpoint in SEARCH_ENDPOINTS:
+        preferred = self._preferred_endpoint
+        endpoints = [preferred] if preferred else []
+        endpoints += [endpoint for endpoint in SEARCH_ENDPOINTS if endpoint != preferred]
+        for endpoint in endpoints:
             try:
                 payload = self._get_json(endpoint, params)
                 products = extract_products(payload)
                 parsed = parse_search_items(products)
                 if parsed:
+                    self._preferred_endpoint = endpoint
                     return parsed
+                if endpoint == preferred and page > 1:
+                    return []  # the working endpoint says the results ended
                 saw_empty_response = True
             except WildberriesRateLimitError as error:
                 raise error
@@ -142,7 +158,9 @@ class WildberriesClient:
 
     def _search_reef(self, query: str, page: int) -> list[SearchResultItem]:
         page = max(int(page or 1), 1)
-        query_key = " ".join(str(query or "").casefold().split())
+        query_key = normalize_query(query)
+        if (query_key, page) in self._reef_cache:
+            return self._reef_cache[(query_key, page)]
         known_total_pages = self._reef_total_pages.get(query_key, REEF_MAX_SEARCH_PAGES)
         if page > min(known_total_pages, REEF_MAX_SEARCH_PAGES):
             return []
@@ -170,9 +188,9 @@ class WildberriesClient:
             self._reef_total_pages[query_key] = max(min(total_pages, REEF_MAX_SEARCH_PAGES), 1)
 
         results = data.get("results")
-        if not isinstance(results, list):
-            return []
-        return parse_reef_search_items(results)
+        items = parse_reef_search_items(results) if isinstance(results, list) else []
+        self._reef_cache[(query_key, page)] = items
+        return items
 
     def _post_reef_json(self, body: dict[str, Any]) -> dict[str, Any]:
         raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")

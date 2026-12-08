@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from wb_position_bot.wildberries import (
     SEARCH_ENDPOINTS,
@@ -11,6 +12,35 @@ from wb_position_bot.wildberries import (
     parse_search_item,
     timeout_or_network_error_message,
 )
+
+
+class WildberriesCacheTest(unittest.TestCase):
+    def test_reef_is_called_once_for_the_same_query(self):
+        client = WildberriesClient(reef_api_key="key")
+        payload = {"ok": True, "data": {"total_pages": 1, "results": [{"product_id": 5, "position": 1}]}}
+        with patch.object(client, "_post_reef_json", return_value=payload) as request:
+            first = client.search("1С Бухгалтерия")
+            second = client.search("1с   бухгалтерия")
+
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(first, second)
+
+    def test_working_endpoint_empty_next_page_stops_immediately(self):
+        client = WildberriesClient(retries=1)
+        calls = []
+
+        def get_json(endpoint, params):
+            calls.append((endpoint, params["page"]))
+            products = [{"id": 1, "name": "Product"}] if params["page"] == "1" else []
+            return {"data": {"products": products}}
+
+        with patch.object(client, "_warm_up"), patch.object(client, "_get_json", side_effect=get_json):
+            client.search("test", page=1)
+            client.search("test", page=1)
+            result = client.search("test", page=2)
+
+        self.assertEqual(result, [])
+        self.assertEqual(calls, [(SEARCH_ENDPOINTS[0], "1"), (SEARCH_ENDPOINTS[0], "2")])
 
 
 class WildberriesParsingTest(unittest.TestCase):

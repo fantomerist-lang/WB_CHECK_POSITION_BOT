@@ -1,18 +1,45 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 
-from .models import PositionAnalysis, ProductTarget
+from .models import PositionAnalysis, ProductTarget, normalize_query
+
+
+log = logging.getLogger(__name__)
+
+# Bump when migrate() gains a step or normalize_query() changes.
+SCHEMA_VERSION = 1
+BUSY_TIMEOUT_SECONDS = 30.0
+_migrated_paths: set[str] = set()
 
 
 def connect(path: str) -> sqlite3.Connection:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    """Open a connection; the caller must close it (see contextlib.closing).
+
+    The schema is migrated once per database file per process.
+    """
+    in_memory = path == ":memory:"
+    if not in_memory:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
-    migrate(conn)
+    try:
+        conn.execute(f"pragma busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+        key = "" if in_memory else str(Path(path).resolve())
+        # user_version also catches a database file that was replaced under us.
+        if key not in _migrated_paths or conn.execute("pragma user_version").fetchone()[0] < SCHEMA_VERSION:
+            if not in_memory:
+                conn.execute("pragma journal_mode = WAL")
+            migrate(conn)
+            if key:
+                _migrated_paths.add(key)
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -87,6 +114,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "tracked_products", "external_id", "text not null default ''")
     ensure_column(conn, "tracked_products", "owner_chat_id", "integer not null default 0")
     ensure_column(conn, "position_checks", "check_source", "text not null default 'manual'")
+    ensure_column(conn, "tracked_products", "normalized_query", "text not null default ''")
     conn.execute("create index if not exists idx_tracked_products_owner on tracked_products(owner_chat_id)")
     conn.execute("update tracked_products set marketplace = 'wb' where marketplace is null or marketplace = ''")
     conn.execute(
@@ -96,13 +124,37 @@ def migrate(conn: sqlite3.Connection) -> None:
     conn.execute("drop index if exists idx_tracked_products_nm_id")
     conn.execute("drop index if exists idx_tracked_products_wb_nm_id")
     conn.execute("drop index if exists idx_tracked_products_market_external")
-    conn.execute("drop index if exists idx_tracked_products_market_external_query")
-    conn.execute(
-        "create unique index if not exists idx_tracked_products_market_external_query "
-        "on tracked_products(owner_chat_id, marketplace, external_id, lower(search_query)) "
-        "where external_id != ''"
-    )
+    _ensure_unique_query_index(conn)
+    _backfill_normalized_queries(conn)
+    conn.execute(f"pragma user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _ensure_unique_query_index(conn: sqlite3.Connection) -> None:
+    name = "idx_tracked_products_market_external_query"
+    row = conn.execute("select sql from sqlite_master where type = 'index' and name = ?", (name,)).fetchone()
+    if row and "owner_chat_id" in str(row[0]):
+        return
+    if row:  # pre multi-user definition
+        conn.execute(f"drop index {name}")
+    try:
+        conn.execute(
+            f"create unique index {name} "
+            "on tracked_products(owner_chat_id, marketplace, external_id, lower(search_query)) "
+            "where external_id != ''"
+        )
+    except sqlite3.IntegrityError:
+        log.warning("Old duplicate queries prevent the unique index; remove them with /delete")
+
+
+def _backfill_normalized_queries(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("select id, search_query, normalized_query from tracked_products").fetchall()
+    changed = [
+        (normalize_query(row["search_query"]), row["id"])
+        for row in rows
+        if row["normalized_query"] != normalize_query(row["search_query"])
+    ]
+    conn.executemany("update tracked_products set normalized_query = ? where id = ?", changed)
 
 
 def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -172,6 +224,15 @@ def get_authorized_user(conn: sqlite3.Connection, chat_id: int) -> sqlite3.Row |
         "select * from bot_users where chat_id = ? and active = 1",
         (int(chat_id),),
     ).fetchone()
+
+
+def user_labels(conn: sqlite3.Connection) -> dict[int, str]:
+    """Names of every user ever connected (revoked users still own history)."""
+    rows = conn.execute("select chat_id, username, display_name from bot_users").fetchall()
+    return {
+        int(row["chat_id"]): str(row["display_name"] or row["username"] or row["chat_id"])
+        for row in rows
+    }
 
 
 def active_authorized_users(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -324,50 +385,49 @@ def set_target_active(conn: sqlite3.Connection, target_id: int, active: bool) ->
 def _existing_target_id(conn: sqlite3.Connection, target: ProductTarget) -> int | None:
     if target.id:
         return target.id
+    same_query = conn.execute(
+        "select * from tracked_products "
+        "where owner_chat_id = ? and marketplace = ? and normalized_query = ?",
+        (target.owner_chat_id, target.marketplace, normalize_query(target.search_query)),
+    ).fetchall()
+
+    matchers = []
     if target.external_id:
-        row = conn.execute(
-            "select id from tracked_products "
-            "where owner_chat_id = ? and marketplace = ? and external_id = ? "
-            "and lower(search_query) = lower(?)",
-            (target.owner_chat_id, target.marketplace, target.external_id, target.search_query),
-        ).fetchone()
-        if row:
-            return int(row["id"])
+        matchers.append(lambda row: row["external_id"] == target.external_id)
     if target.marketplace == "wb" and target.nm_id:
-        row = conn.execute(
-            "select id from tracked_products "
-            "where owner_chat_id = ? and marketplace = 'wb' and nm_id = ? "
-            "and lower(search_query) = lower(?)",
-            (target.owner_chat_id, target.nm_id, target.search_query),
-        ).fetchone()
-        if row:
-            return int(row["id"])
+        matchers.append(lambda row: row["nm_id"] == target.nm_id)
     if target.sku:
-        row = conn.execute(
-            "select id from tracked_products "
-            "where owner_chat_id = ? and marketplace = ? and sku = ? and sku != '' "
-            "and lower(search_query) = lower(?)",
-            (target.owner_chat_id, target.marketplace, target.sku, target.search_query),
-        ).fetchone()
-        if row:
-            return int(row["id"])
+        matchers.append(lambda row: row["sku"] == target.sku)
     if not target.external_id and not target.nm_id and target.search_query:
-        row = conn.execute(
-            """
-            select id
-            from tracked_products
-            where marketplace = ?
-              and owner_chat_id = ?
-              and lower(search_query) = lower(?)
-              and lower(own_supplier_name) = lower(?)
-            order by id
-            limit 1
-            """,
-            (target.marketplace, target.owner_chat_id, target.search_query, target.own_supplier_name),
-        ).fetchone()
-        if row:
-            return int(row["id"])
+        supplier = normalize_query(target.own_supplier_name)
+        matchers.append(lambda row: normalize_query(row["own_supplier_name"]) == supplier)
+
+    # Databases may already hold duplicates. Pick the row whose text is closest,
+    # so that rewriting its query cannot collide with a sibling in the unique index.
+    def preference(row: sqlite3.Row) -> tuple[bool, bool, bool, int]:
+        stored = str(row["search_query"])
+        return (
+            stored != target.search_query,
+            stored.encode().lower() != target.search_query.encode().lower(),
+            not row["active"],
+            int(row["id"]),
+        )
+
+    for matches in matchers:
+        found = [row for row in same_query if matches(row)]
+        if found:
+            return int(min(found, key=preference)["id"])
     return None
+
+
+def duplicate_target_groups(targets: list[ProductTarget]) -> list[list[ProductTarget]]:
+    """Records that watch the same card with the same query (any owner)."""
+    groups: dict[tuple[str, str, str], list[ProductTarget]] = {}
+    for target in targets:
+        card = target.product_id() or normalize_query(target.own_supplier_name)
+        key = (target.marketplace, card, normalize_query(target.search_query))
+        groups.setdefault(key, []).append(target)
+    return [group for group in groups.values() if len(group) > 1]
 
 
 def upsert_target(conn: sqlite3.Connection, target: ProductTarget) -> ProductTarget:
@@ -391,6 +451,7 @@ def upsert_target(conn: sqlite3.Connection, target: ProductTarget) -> ProductTar
         target.own_supplier_name,
         target.note,
         1 if target.active else 0,
+        normalize_query(target.search_query),
     )
     if existing_id:
         conn.execute(
@@ -407,6 +468,7 @@ def upsert_target(conn: sqlite3.Connection, target: ProductTarget) -> ProductTar
                 own_supplier_name = ?,
                 note = ?,
                 active = ?,
+                normalized_query = ?,
                 updated_at = current_timestamp
             where id = ?
             """,
@@ -421,8 +483,8 @@ def upsert_target(conn: sqlite3.Connection, target: ProductTarget) -> ProductTar
         """
         insert into tracked_products(
           owner_chat_id, marketplace, external_id, nm_id, sku, name, search_query,
-          own_supplier_id, own_supplier_name, note, active
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          own_supplier_id, own_supplier_name, note, active, normalized_query
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         values,
     )
@@ -433,6 +495,9 @@ def upsert_target(conn: sqlite3.Connection, target: ProductTarget) -> ProductTar
 
 
 def save_position_check(conn: sqlite3.Connection, analysis: PositionAnalysis, check_source: str = "manual") -> int:
+    """Store a check; returns 0 for an incomplete one, which must not show as "not found"."""
+    if analysis.incomplete:
+        return 0
     if not analysis.target.id:
         saved = upsert_target(conn, analysis.target)
         analysis = analysis.with_target(saved)

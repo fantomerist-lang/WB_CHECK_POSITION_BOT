@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from wb_position_bot.models import PositionAnalysis, ProductTarget, SearchResultItem
-from wb_position_bot.report import format_full_report_messages, format_short_summary
+from wb_position_bot.report import format_full_report_messages, format_short_summary, money
 
 
 def item(rank: int, nm_id: int, name: str, supplier: str, price: float | None = None) -> SearchResultItem:
@@ -18,6 +18,14 @@ def item(rank: int, nm_id: int, name: str, supplier: str, price: float | None = 
 
 
 class ReportTest(unittest.TestCase):
+    def test_money_never_uses_scientific_notation(self):
+        self.assertEqual(money(10470), "10 470 ₽")
+        self.assertEqual(money(10470.0), "10 470 ₽")
+        self.assertEqual(money(10470.5), "10 470.50 ₽")
+        self.assertEqual(money(1_000_000), "1 000 000 ₽")
+        self.assertEqual(money(30_000_000_000), "30 000 000 000 ₽")
+        self.assertEqual(money(None), "-")
+
     def test_short_summary_includes_numbered_top_items(self):
         analysis = PositionAnalysis(
             target=ProductTarget(id=1, nm_id=42, search_query="query"),

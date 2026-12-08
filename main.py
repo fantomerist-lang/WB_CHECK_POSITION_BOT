@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from wb_position_bot.analytics import (
@@ -12,6 +13,7 @@ from wb_position_bot.analytics import (
     render_week_position_chart,
 )
 from wb_position_bot.analyzer import analyze_target
+from wb_position_bot.clients import build_wb_client, build_ym_client, search_depth, uses_position_limit
 from wb_position_bot.config import get_config
 from wb_position_bot.db import (
     active_targets,
@@ -25,8 +27,8 @@ from wb_position_bot.db import (
 )
 from wb_position_bot.models import ProductTarget
 from wb_position_bot.report import format_analysis
-from wb_position_bot.wildberries import WildberriesClient, WildberriesError
-from wb_position_bot.yandex_market import YandexMarketClient, YandexMarketError
+from wb_position_bot.wildberries import WildberriesError
+from wb_position_bot.yandex_market import YandexMarketError
 
 
 def configure_stdio() -> None:
@@ -38,33 +40,8 @@ def configure_stdio() -> None:
 def _client(target: ProductTarget):
     config = get_config(require_telegram=False)
     if target.marketplace == "ym":
-        return YandexMarketClient(
-            region_id=config.ym_region_id,
-            timeout=config.request_timeout,
-            request_delay_seconds=config.ym_request_delay_seconds,
-            request_delay_jitter_seconds=config.ym_request_delay_jitter_seconds,
-            retries=config.ym_request_retries,
-            proxy_url=config.ym_proxy_url,
-            proxy_auth_token=config.ym_proxy_auth_token,
-            proxy_insecure_ssl=config.ym_proxy_insecure_ssl,
-            enrich_sellers=config.ym_enrich_sellers,
-        )
-    return WildberriesClient(
-        dest=config.wb_dest,
-        currency=config.wb_currency,
-        locale=config.wb_locale,
-        timeout=config.request_timeout,
-        request_delay_seconds=config.wb_request_delay_seconds,
-        request_delay_jitter_seconds=config.wb_request_delay_jitter_seconds,
-        retries=config.wb_request_retries,
-        rate_limit_cooldown_seconds=config.wb_429_cooldown_seconds,
-        proxy_url=config.wb_proxy_url,
-        proxy_auth_token=config.wb_proxy_auth_token,
-        proxy_insecure_ssl=config.wb_proxy_insecure_ssl,
-        reef_api_key=config.reef_api_key,
-        reef_api_url=config.reef_api_url,
-        reef_country=config.reef_country,
-    )
+        return build_ym_client(config)
+    return build_wb_client(config)
 
 
 def _max_pages(config, target: ProductTarget) -> int:
@@ -96,86 +73,86 @@ def cmd_init_db(args) -> int:
 
 def cmd_add(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    target = ProductTarget(
-        marketplace=args.marketplace,
-        external_id=args.external_id or (str(args.nm_id) if args.nm_id else ""),
-        nm_id=args.nm_id,
-        sku=args.sku or (str(args.nm_id) if args.nm_id else ""),
-        name=args.name
-        or (f"Яндекс Маркет {args.external_id}" if args.marketplace == "ym" and args.external_id else "")
-        or (f"WB {args.nm_id}" if args.nm_id else args.query),
-        search_query=args.query,
-        own_supplier_id=args.supplier_id,
-        own_supplier_name=args.supplier or "",
-        note=args.note or "",
-        active=not args.inactive,
-    )
-    saved = upsert_target(conn, target)
-    print(
-        f"Сохранено: id={saved.id}, marketplace={saved.marketplace}, "
-        f"product_id={saved.product_id()}, query={saved.search_query!r}"
-    )
-    return 0
+    with closing(connect(config.database_path)) as conn:
+        target = ProductTarget(
+            marketplace=args.marketplace,
+            external_id=args.external_id or (str(args.nm_id) if args.nm_id else ""),
+            nm_id=args.nm_id,
+            sku=args.sku or (str(args.nm_id) if args.nm_id else ""),
+            name=args.name
+            or (f"Яндекс Маркет {args.external_id}" if args.marketplace == "ym" and args.external_id else "")
+            or (f"WB {args.nm_id}" if args.nm_id else args.query),
+            search_query=args.query,
+            own_supplier_id=args.supplier_id,
+            own_supplier_name=args.supplier or "",
+            note=args.note or "",
+            active=not args.inactive,
+        )
+        saved = upsert_target(conn, target)
+        print(
+            f"Сохранено: id={saved.id}, marketplace={saved.marketplace}, "
+            f"product_id={saved.product_id()}, query={saved.search_query!r}"
+        )
+        return 0
 
 
 def cmd_list(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    targets = active_targets(conn, include_inactive=args.all)
-    if not targets:
-        print("В базе пока нет карточек.")
+    with closing(connect(config.database_path)) as conn:
+        targets = active_targets(conn, include_inactive=args.all)
+        if not targets:
+            print("В базе пока нет карточек.")
+            return 0
+        for target in targets:
+            status = "active" if target.active else "inactive"
+            print(
+                f"{target.id}: marketplace={target.marketplace} | product_id={target.product_id() or '-'} | "
+                f"{status} | {target.search_query}"
+            )
         return 0
-    for target in targets:
-        status = "active" if target.active else "inactive"
-        print(
-            f"{target.id}: marketplace={target.marketplace} | product_id={target.product_id() or '-'} | "
-            f"{status} | {target.search_query}"
-        )
-    return 0
 
 
 def cmd_analyze(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    target = _target_from_args(conn, args)
-    try:
-        analysis = analyze_target(target, _client(target), max_pages=args.pages or _max_pages(config, target))
-    except (WildberriesError, YandexMarketError) as error:
-        print(f"Ошибка {target.marketplace_label()}: {error}", file=sys.stderr)
-        return 2
-    save_position_check(conn, analysis)
-    print(format_analysis(analysis))
-    return 0
+    with closing(connect(config.database_path)) as conn:
+        target = _target_from_args(conn, args)
+        try:
+            analysis = analyze_target(target, _client(target), max_pages=args.pages or _max_pages(config, target))
+        except (WildberriesError, YandexMarketError) as error:
+            print(f"Ошибка {target.marketplace_label()}: {error}", file=sys.stderr)
+            return 2
+        save_position_check(conn, analysis)
+        print(format_analysis(analysis))
+        return 0
 
 
 def cmd_analyze_all(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    targets = active_targets(conn)
-    if args.limit:
-        targets = targets[: args.limit]
-    if not targets:
-        print("Нет активных карточек для анализа.")
-        return 0
+    with closing(connect(config.database_path)) as conn:
+        targets = active_targets(conn)
+        if args.limit:
+            targets = targets[: args.limit]
+        if not targets:
+            print("Нет активных карточек для анализа.")
+            return 0
 
-    clients = {marketplace: _client(ProductTarget(marketplace=marketplace)) for marketplace in ("wb", "ym")}
-    exit_code = 0
-    for index, target in enumerate(targets, start=1):
-        print(f"\n[{index}/{len(targets)}] {target.search_query}")
-        try:
-            analysis = analyze_target(
-                target,
-                clients[target.marketplace],
-                max_pages=args.pages or _max_pages(config, target),
-            )
-        except (WildberriesError, YandexMarketError) as error:
-            print(f"Ошибка {target.marketplace_label()}: {error}", file=sys.stderr)
-            exit_code = 2
-            continue
-        save_position_check(conn, analysis)
-        print(format_analysis(analysis))
-    return exit_code
+        clients = {marketplace: _client(ProductTarget(marketplace=marketplace)) for marketplace in ("wb", "ym")}
+        exit_code = 0
+        for index, target in enumerate(targets, start=1):
+            print(f"\n[{index}/{len(targets)}] {target.search_query}")
+            try:
+                analysis = analyze_target(
+                    target,
+                    clients[target.marketplace],
+                    max_pages=args.pages or _max_pages(config, target),
+                )
+            except (WildberriesError, YandexMarketError) as error:
+                print(f"Ошибка {target.marketplace_label()}: {error}", file=sys.stderr)
+                exit_code = 2
+                continue
+            save_position_check(conn, analysis)
+            print(format_analysis(analysis))
+        return exit_code
 
 
 def _chart_output(args, prefix: str, target: ProductTarget, suffix: str) -> Path:
@@ -188,46 +165,47 @@ def _chart_output(args, prefix: str, target: ProductTarget, suffix: str) -> Path
 
 def cmd_week(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    target = _target_from_args(conn, args)
-    week = current_week_range(config.timezone)
-    points = load_position_history(
-        conn,
-        target,
-        config.timezone,
-        start=week.start,
-        end=week.end,
-        check_source="auto",
-    )
-    output = _chart_output(args, "week", target, week.key)
-    render_week_position_chart(
-        target,
-        points,
-        output,
-        week,
-        max_search_pages=_max_pages(config, target),
-    )
-    print(format_history_summary(target, points, f"Текущая неделя {week.label()}"))
-    print(f"График сохранен: {output}")
-    return 0
+    with closing(connect(config.database_path)) as conn:
+        target = _target_from_args(conn, args)
+        week = current_week_range(config.timezone)
+        points = load_position_history(
+            conn,
+            target,
+            config.timezone,
+            start=week.start,
+            end=week.end,
+            check_source="auto",
+        )
+        output = _chart_output(args, "week", target, week.key)
+        render_week_position_chart(
+            target,
+            points,
+            output,
+            week,
+            max_search_pages=search_depth(config, target.marketplace),
+            is_position_limit=uses_position_limit(config, target.marketplace),
+        )
+        print(format_history_summary(target, points, f"Текущая неделя {week.label()}"))
+        print(f"График сохранен: {output}")
+        return 0
 
 
 def cmd_stats(args) -> int:
     config = get_config(require_telegram=False)
-    conn = connect(config.database_path)
-    target = _target_from_args(conn, args)
-    points = load_position_history(conn, target, config.timezone)
-    output = _chart_output(args, "stats", target, "all-time")
-    render_position_chart(
-        target,
-        points,
-        output,
-        title=f"{target.marketplace_label()}: позиции за все время",
-        subtitle=f"{target.search_query} | {target.label()}",
-    )
-    print(format_history_summary(target, points, "Статистика за все время"))
-    print(f"График сохранен: {output}")
-    return 0
+    with closing(connect(config.database_path)) as conn:
+        target = _target_from_args(conn, args)
+        points = load_position_history(conn, target, config.timezone)
+        output = _chart_output(args, "stats", target, "all-time")
+        render_position_chart(
+            target,
+            points,
+            output,
+            title=f"{target.marketplace_label()}: позиции за все время",
+            subtitle=f"{target.search_query} | {target.label()}",
+        )
+        print(format_history_summary(target, points, "Статистика за все время"))
+        print(f"График сохранен: {output}")
+        return 0
 
 
 def cmd_bot(args) -> int:

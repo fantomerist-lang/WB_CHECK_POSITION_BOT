@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import http.client
 import json
+import math
 import random
 import re
 import socket
@@ -13,12 +14,16 @@ import urllib.request
 from dataclasses import replace
 from typing import Any
 
-from .models import SearchResultItem
+from .models import SearchResultItem, normalize_query
 from .wildberries import USER_AGENTS, build_opener
 
 
 class YandexMarketError(RuntimeError):
     pass
+
+
+# Extra attempts after a CAPTCHA page, each with another User-Agent.
+CAPTCHA_RETRIES = 2
 
 
 APIFY_YANDEX_ENDPOINT = (
@@ -76,6 +81,7 @@ class YandexMarketClient:
         self._last_request_at = 0.0
         self._seller_cache: dict[int, str] = {}
         self._apify_cache: dict[str, list[SearchResultItem]] = {}
+        self._html_cache: dict[tuple[str, int], list[SearchResultItem]] = {}
         self._operation_deadline: float | None = None
 
     def start_operation(self, timeout_seconds: float) -> None:
@@ -88,6 +94,9 @@ class YandexMarketClient:
     def search(self, query: str, page: int = 1) -> list[SearchResultItem]:
         if self.apify_api_token:
             return self._search_apify(query, page)
+        cache_key = (normalize_query(query), page)
+        if cache_key in self._html_cache:
+            return self._html_cache[cache_key]
         params = {
             "text": query,
             "lr": str(self.region_id),
@@ -99,6 +108,7 @@ class YandexMarketClient:
         items = parse_yandex_search_html(raw)
         if page == 1 and self.enrich_sellers:
             items = self._enrich_top_sellers(items, limit=5)
+        self._html_cache[cache_key] = items
         return items
 
     def not_found_scope(self, pages_checked: int, items_checked: int) -> str:
@@ -109,7 +119,7 @@ class YandexMarketClient:
     def _search_apify(self, query: str, page: int) -> list[SearchResultItem]:
         if page > 1:
             return []
-        query_key = " ".join(str(query or "").casefold().split())
+        query_key = normalize_query(query)
         if query_key in self._apify_cache:
             return self._apify_cache[query_key]
 
@@ -186,7 +196,7 @@ class YandexMarketClient:
             if not item.url:
                 continue
             try:
-                detail_html = self._get_html(item.url)
+                detail_html = self._get_html(item.url, captcha_retries=0)
             except YandexMarketError:
                 continue
             seller_name = extract_seller_name(detail_html, item.supplier_id)
@@ -195,9 +205,13 @@ class YandexMarketClient:
                 enriched[index] = replace(item, supplier_name=seller_name)
         return enriched
 
-    def _get_html(self, url: str) -> str:
+    def _get_html(self, url: str, captcha_retries: int = CAPTCHA_RETRIES) -> str:
         last_error: Exception | None = None
-        for attempt in range(1, self.retries + 1):
+        attempt = 0
+        captcha_hits = 0
+        user_agent = random.choice(USER_AGENTS)
+        while attempt < self.retries:
+            attempt += 1
             self._wait_for_slot()
             remaining = self._remaining_time()
             request = urllib.request.Request(
@@ -207,7 +221,7 @@ class YandexMarketClient:
                     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.7",
                     "Cache-Control": "no-cache",
                     "Referer": "https://market.yandex.ru/",
-                    "User-Agent": random.choice(USER_AGENTS),
+                    "User-Agent": user_agent,
                 },
             )
             try:
@@ -215,7 +229,13 @@ class YandexMarketClient:
                 with self.opener.open(request, timeout=max(request_timeout, 0.5)) as response:
                     raw = response.read().decode("utf-8", errors="replace")
                 if is_blocked_page(raw):
-                    raise YandexMarketError("Яндекс Маркет повернув сторінку перевірки або CAPTCHA")
+                    if captcha_hits < captcha_retries:
+                        captcha_hits += 1
+                        attempt -= 1  # CAPTCHA retries are counted separately
+                        user_agent = random.choice([value for value in USER_AGENTS if value != user_agent])
+                        self._sleep(5.0 * captcha_hits)
+                        continue
+                    raise YandexMarketError("Яндекс Маркет вернул страницу проверки (CAPTCHA)")
                 return raw
             except urllib.error.HTTPError as error:
                 last_error = error
@@ -228,10 +248,8 @@ class YandexMarketClient:
                 if attempt < self.retries:
                     self._sleep(min(2.5 * attempt, 10.0))
                     continue
-                raise YandexMarketError(f"помилка мережі: {error}") from error
-            except YandexMarketError:
-                raise
-        raise YandexMarketError(str(last_error or "не вдалося отримати пошукову видачу"))
+                raise YandexMarketError(f"ошибка сети: {error}") from error
+        raise YandexMarketError(str(last_error or "не удалось получить поисковую выдачу"))
 
     def _wait_for_slot(self) -> None:
         delay = self.request_delay_seconds
@@ -287,7 +305,8 @@ def parse_apify_search_items(rows: list[dict[str, Any]]) -> list[SearchResultIte
             continue
         seen.add(identity)
 
-        price = parse_market_price(row.get("price"))
+        seller = first_dict(row, "seller", "shop", "business", "merchant")
+        price = parse_market_price(row.get("price"), allow_micro_units=True)
         position = first_int(row, "searchPosition", "position") or index + 1
         item = SearchResultItem(
             rank=position,
@@ -296,8 +315,14 @@ def parse_apify_search_items(rows: list[dict[str, Any]]) -> list[SearchResultIte
             alternate_ids=tuple(value for value in id_candidates if value != external_id),
             name=first_text(row, "title", "name", "modelName"),
             brand=first_text(row, "brand"),
-            supplier_id=first_int(row, "businessId", "shopId", "supplierId", "vendorId"),
-            supplier_name=first_text(row, "sellerName", "shopName", "supplierName"),
+            supplier_id=(
+                first_int(row, "businessId", "shopId", "supplierId", "vendorId")
+                or first_int(seller, "id", "businessId", "shopId")
+            ),
+            supplier_name=(
+                first_text(row, "sellerName", "shopName", "supplierName", "businessName", "merchantName")
+                or first_text(seller, "name", "businessName", "shopName")
+            ),
             price=price,
             sale_price=price,
             rating=parse_float(row.get("rating")),
@@ -346,6 +371,13 @@ def parse_yandex_search_html(raw: str) -> list[SearchResultItem]:
         product_id = first_int(item, "productId", "modelId")
         sku_id = first_text(item, "skuId", "marketSku")
         external_id = offer_to_osku.get(offer_id) or sku_id or str(product_id or "")
+        id_candidates = [
+            offer_to_osku.get(offer_id, ""),
+            *(first_text(item, key) for key in ("oskuId", "skuId", "marketSku", "productId", "modelId")),
+        ]
+        alternate_ids = tuple(
+            dict.fromkeys(value for value in id_candidates if value and value != external_id)
+        )
         identity = offer_id or external_id
         if not identity or identity in seen:
             continue
@@ -360,16 +392,20 @@ def parse_yandex_search_html(raw: str) -> list[SearchResultItem]:
             "supplierName",
             "vendorName",
         )
-        if not supplier_name and business_id:
-            supplier_name = seller_names.get(business_id, "")
+        if not supplier_name:
+            for key in ("businessId", "shopId", "supplierId"):
+                supplier_name = seller_names.get(first_int(item, key) or 0, "")
+                if supplier_name:
+                    break
 
-        price = parse_market_price(item.get("price"))
+        price = parse_market_price(item.get("price"), allow_micro_units=True)
         url = find_product_url(text, external_id, offer_id)
         parsed.append(
             SearchResultItem(
                 rank=0,
                 nm_id=product_id or 0,
                 external_id=external_id,
+                alternate_ids=alternate_ids,
                 name=first_text(item, "name", "title", "productName"),
                 brand=first_text(item, "brand", "vendor"),
                 supplier_id=business_id,
@@ -407,13 +443,27 @@ def json_objects_after_marker(text: str, marker: str) -> list[dict[str, Any]]:
 
 
 def extract_offer_to_osku(text: str) -> dict[str, str]:
-    result: dict[str, str] = {}
+    """Pair each oskuId with the closest offerId before or after it.
+
+    The window now overlaps neighbouring cards, so an offerId from the same JSON
+    object always beats one separated by a brace, and then distance decides.
+    """
+    best: dict[str, tuple[tuple[bool, int], str]] = {}
     for match in re.finditer(r'"oskuId"\s*:\s*"?(\d+)"?', text):
-        window = text[match.start() : match.start() + 900]
-        offer = re.search(r'"offerId"\s*:\s*"([^"\\]+)"', window)
-        if offer:
-            result[offer.group(1)] = match.group(1)
-    return result
+        start = max(match.start() - 900, 0)
+        window = text[start : match.start() + 900]
+        anchor = match.start() - start
+        candidates = []
+        for offer in re.finditer(r'"offerId"\s*:\s*"([^"\\]+)"', window):
+            between = window[min(anchor, offer.start()) : max(anchor, offer.start())]
+            crosses_object = "{" in between or "}" in between
+            candidates.append(((crosses_object, abs(offer.start() - anchor)), offer.group(1)))
+        if not candidates:
+            continue
+        score, offer_id = min(candidates)
+        if offer_id not in best or score < best[offer_id][0]:
+            best[offer_id] = (score, match.group(1))
+    return {offer_id: osku for offer_id, (_, osku) in best.items()}
 
 
 def extract_seller_names(text: str) -> dict[int, str]:
@@ -430,6 +480,9 @@ def extract_seller_names(text: str) -> dict[int, str]:
     for match in reverse_pattern.finditer(text):
         result[int(match.group(2))] = decode_json_text(match.group(1))
 
+    for seller_id, name in extract_seller_blocks(text).items():
+        result.setdefault(seller_id, name)
+
     for match in re.finditer(r'"businessId"\s*:\s*"?(\d+)"?', text):
         business_id = int(match.group(1))
         if business_id in result:
@@ -439,6 +492,65 @@ def extract_seller_names(text: str) -> dict[int, str]:
         if name:
             result[business_id] = name
     return result
+
+
+def extract_seller_blocks(text: str) -> dict[int, str]:
+    """Read shop names from standalone shop/business JSON blocks and collections.
+
+    A bare "id" + "name" pair is trusted only inside such a block: elsewhere it is
+    usually a product or a category.
+    """
+    result: dict[int, str] = {}
+
+    def remember(value: dict[str, Any], key_id: str = "") -> None:
+        name = first_text_value(value, "name", "shopName", "businessName")
+        if not name:
+            return
+        ids = [first_int(value, key) for key in ("id", "businessId", "shopId")]
+        if key_id.isdigit():
+            ids.append(int(key_id))
+        for seller_id in ids:
+            if seller_id:
+                result.setdefault(seller_id, name)
+
+    container = r'"(?:shop|shops|business|businesses|seller|supplier)"\s*:\s*(?=\{)'
+    decoder = json.JSONDecoder()
+    for match in re.finditer(container, text):
+        try:
+            value, _ = decoder.raw_decode(text, match.end())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        remember(value)
+        for key, nested in value.items():
+            if isinstance(nested, dict):
+                remember(nested, str(key))
+
+    entity = r'\{[^{}]*"entity"\s*:\s*"(?:shop|business|supplier)"[^{}]*\}'
+    for match in re.finditer(entity, text):
+        try:
+            remember(json.loads(match.group(0)))
+        except json.JSONDecodeError:
+            continue
+    return result
+
+
+def first_text_value(item: dict[str, Any], *keys: str) -> str:
+    """Like first_text, but ignores nested objects instead of stringifying them."""
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return clean_text(value)
+    return ""
+
+
+def first_dict(item: dict[str, Any], *keys: str) -> dict[str, Any]:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 def extract_seller_name(text: str, business_id: int) -> str:
@@ -483,14 +595,49 @@ def find_product_url(text: str, external_id: str, offer_id: str) -> str:
     return "https://market.yandex.ru/"
 
 
-def parse_market_price(raw: Any) -> float | None:
+# pendingCartItem (and possibly the Apify actor) reports rubles * 1_000_000.
+MICRO_UNITS = 1_000_000
+MICRO_UNITS_THRESHOLD = 100_000_000
+
+
+def parse_market_price(raw: Any, allow_micro_units: bool = False) -> float | None:
+    """Return a price in rubles from a number, a "10 470 ₽" string or a price dict."""
     if isinstance(raw, dict):
-        raw = raw.get("value") or raw.get("current") or raw.get("discount")
+        for key in ("value", "current", "discount", "price", "amount"):
+            parsed = parse_market_price(raw.get(key), allow_micro_units)
+            if parsed is not None:
+                return parsed
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = _number_from_price_text(raw)
     try:
         value = float(raw)
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    # A whole number of kopecks expressed in micro-units is a multiple of 10 000.
+    if allow_micro_units and value >= MICRO_UNITS_THRESHOLD and value % 10_000 == 0:
+        value /= MICRO_UNITS
+    return value
+
+
+def _number_from_price_text(text: str) -> str | None:
+    compact = re.sub(r"\s+", "", text)  # \s also matches non-breaking and thin spaces
+    if not compact or "%" in compact or compact.startswith(("-", "−")):
+        return None
+    match = re.search(r"\d+(?:[.,]\d+)*(?:[eE]\+?\d+)?", compact)
+    if not match:
+        return None
+    number = match.group(0)
+    if "," in number and "." in number:
+        thousands = "," if number.rfind(".") > number.rfind(",") else "."
+        number = number.replace(thousands, "")
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+", number):
+        number = number.replace(",", "")
+    return number.replace(",", ".")
 
 
 def first_text(item: dict[str, Any], *keys: str) -> str:

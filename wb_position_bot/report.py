@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import math
+
 from .models import PositionAnalysis, SearchResultItem
 
 
 def money(value: float | None) -> str:
     if value is None:
         return "-"
-    return f"{value:g} ₽"
+    number = round(float(value), 2)
+    if not math.isfinite(number):
+        return "-"
+    text = f"{int(number):,}" if number.is_integer() else f"{number:,.2f}"
+    return f"{text.replace(',', ' ')} ₽"
 
 
 def item_line(item: SearchResultItem) -> str:
@@ -20,6 +26,8 @@ def item_line(item: SearchResultItem) -> str:
 
 def position_text(analysis: PositionAnalysis) -> str:
     if analysis.own_position is None:
+        if analysis.incomplete:
+            return f"не определена (проверено только {analysis.pages_checked} стр.)"
         if analysis.search_scope:
             return f"не найдена {analysis.search_scope}"
         return f"не найдена за {analysis.pages_checked} стр."

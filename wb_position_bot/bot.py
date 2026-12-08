@@ -4,12 +4,13 @@ import asyncio
 import hmac
 import logging
 import secrets
-from dataclasses import replace
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 from datetime import datetime, time
 
 from telegram import Update
-from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .analytics import (
@@ -18,11 +19,13 @@ from .analytics import (
     format_all_targets_summary,
     format_history_summary,
     load_position_history,
+    plural_ru,
     render_marketplace_report_pdf,
     render_position_chart,
     render_week_position_chart,
 )
 from .analyzer import analyze_target
+from .clients import build_wb_client, build_ym_client, search_depth, uses_position_limit
 from .config import Config, get_config
 from .db import (
     active_authorized_users,
@@ -34,6 +37,7 @@ from .db import (
     create_member_invite,
     delete_setting,
     disable_targets_for_owner,
+    duplicate_target_groups,
     get_authorized_user,
     get_target_by_id,
     get_setting,
@@ -43,6 +47,7 @@ from .db import (
     set_setting,
     transfer_targets_between_owners,
     upsert_target,
+    user_labels,
 )
 from .models import ProductTarget
 from .report import format_analysis, format_full_report_messages
@@ -54,49 +59,28 @@ from .yandex_market import YandexMarketClient, YandexMarketError
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
+# Telegram rejects messages over 4096 characters.
+MESSAGE_LIMIT = 3900
+SEND_ATTEMPTS = 4
+BUSY_TEXT = "Другая проверка уже выполняется. Дождись её результата и повтори команду."
+
+
+@dataclass(frozen=True)
+class CheckFailure:
+    target: ProductTarget
+    reason: str
+
 
 def db_path(context: ContextTypes.DEFAULT_TYPE) -> str:
     return context.application.bot_data["config"].database_path
 
 
 def wb_client(context: ContextTypes.DEFAULT_TYPE) -> WildberriesClient:
-    config: Config = context.application.bot_data["config"]
-    return WildberriesClient(
-        dest=config.wb_dest,
-        currency=config.wb_currency,
-        locale=config.wb_locale,
-        timeout=config.request_timeout,
-        request_delay_seconds=config.wb_request_delay_seconds,
-        request_delay_jitter_seconds=config.wb_request_delay_jitter_seconds,
-        retries=config.wb_request_retries,
-        rate_limit_cooldown_seconds=config.wb_429_cooldown_seconds,
-        proxy_url=config.wb_proxy_url,
-        proxy_auth_token=config.wb_proxy_auth_token,
-        proxy_insecure_ssl=config.wb_proxy_insecure_ssl,
-        reef_api_key=config.reef_api_key,
-        reef_api_url=config.reef_api_url,
-        reef_country=config.reef_country,
-    )
+    return build_wb_client(context.application.bot_data["config"])
 
 
 def ym_client(context: ContextTypes.DEFAULT_TYPE) -> YandexMarketClient:
-    config: Config = context.application.bot_data["config"]
-    return YandexMarketClient(
-        region_id=config.ym_region_id,
-        timeout=config.ym_request_timeout,
-        request_delay_seconds=config.ym_request_delay_seconds,
-        request_delay_jitter_seconds=config.ym_request_delay_jitter_seconds,
-        retries=config.ym_request_retries,
-        proxy_url=config.ym_proxy_url,
-        proxy_auth_token=config.ym_proxy_auth_token,
-        proxy_insecure_ssl=config.ym_proxy_insecure_ssl,
-        enrich_sellers=config.ym_enrich_sellers,
-        apify_api_token=config.apify_api_token,
-        apify_api_url=config.ym_apify_api_url,
-        apify_max_items=config.ym_apify_max_items,
-        apify_timeout=config.ym_apify_timeout,
-        apify_enrich_products=config.ym_apify_enrich_products,
-    )
+    return build_ym_client(context.application.bot_data["config"])
 
 
 def client_for_target(context: ContextTypes.DEFAULT_TYPE, target: ProductTarget):
@@ -105,12 +89,6 @@ def client_for_target(context: ContextTypes.DEFAULT_TYPE, target: ProductTarget)
 
 def max_pages_for_target(config: Config, target: ProductTarget) -> int:
     return config.ym_max_search_pages if target.marketplace == "ym" else config.wb_max_search_pages
-
-
-def chart_limit_for_target(config: Config, target: ProductTarget) -> int:
-    if target.marketplace == "ym" and config.apify_api_token:
-        return config.ym_apify_max_items
-    return max_pages_for_target(config, target)
 
 
 def check_lock(context: ContextTypes.DEFAULT_TYPE) -> asyncio.Lock:
@@ -142,8 +120,8 @@ def configured_admin_chat_id(context: ContextTypes.DEFAULT_TYPE) -> int | None:
     config: Config = context.application.bot_data["config"]
     if config.admin_chat_id:
         return config.admin_chat_id
-    conn = connect(config.database_path)
-    saved = get_setting(conn, "admin_chat_id")
+    with closing(connect(config.database_path)) as conn:
+        saved = get_setting(conn, "admin_chat_id")
     return int(saved) if saved else None
 
 
@@ -159,8 +137,8 @@ def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 def is_authorized_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
     if is_admin_chat(context, chat_id):
         return True
-    conn = connect(db_path(context))
-    return get_authorized_user(conn, chat_id) is not None
+    with closing(connect(db_path(context))) as conn:
+        return get_authorized_user(conn, chat_id) is not None
 
 
 async def ensure_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -220,6 +198,7 @@ HELP_TEXT = """КАК РАБОТАЕТ БОТ
 ПРОВЕРКИ
 /check ID — проверить одну запись сейчас
 /checkall — проверить все доступные активные записи
+/runreport — прогнать полный автоотчет сейчас: с записью в графики и PDF (только владелец)
 
 ГРАФИКИ
 /week ID — неделя по одной записи
@@ -257,8 +236,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat or not update.effective_message:
         return
+    with closing(connect(db_path(context))) as conn:
+        await _start_with_db(update, context, conn)
+
+
+async def _start_with_db(update: Update, context: ContextTypes.DEFAULT_TYPE, conn) -> None:
+    chat = update.effective_chat
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
     saved = get_setting(conn, "admin_chat_id")
     args = context.args or []
 
@@ -289,11 +273,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             admin_id = configured_admin_chat_id(context)
             if admin_id:
                 label = user.full_name if user else str(chat.id)
-                await safe_send_message(
-                    context,
-                    admin_id,
-                    f"Подключен пользователь: {label} (chat_id {chat.id}).",
-                )
+                await try_send_message(context, admin_id, f"Подключен пользователь: {label} (chat_id {chat.id}).")
             await update.effective_message.reply_text(f"Доступ открыт.\n\n{HELP_TEXT}")
             return
     elif config.setup_key and config.setup_key != "change-me" and (not args or args[0] != config.setup_key):
@@ -310,9 +290,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def invite_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_admin(update, context):
         return
-    conn = connect(db_path(context))
     code = secrets.token_urlsafe(6)
-    create_member_invite(conn, code)
+    with closing(connect(db_path(context))) as conn:
+        create_member_invite(conn, code)
     await update.effective_message.reply_text(
         "Перешли новому пользователю эту команду:\n\n"
         f"/start {code}\n\n"
@@ -323,17 +303,17 @@ async def invite_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_admin(update, context):
         return
-    conn = connect(db_path(context))
     admin_id = configured_admin_chat_id(context)
     lines = [f"Владелец: chat_id {admin_id}"]
-    users = active_authorized_users(conn)
+    with closing(connect(db_path(context))) as conn:
+        users = active_authorized_users(conn)
     if not users:
         lines.append("Подключенных пользователей нет")
     for user in users:
         label = str(user["display_name"] or user["username"] or "без имени")
         username = f"@{user['username']}" if user["username"] else "без username"
         lines.append(f"Пользователь: {label}, {username}, chat_id {user['chat_id']}")
-    await update.effective_message.reply_text("\n".join(lines))
+    await safe_send_message(context, update.effective_chat.id, "\n".join(lines))
 
 
 async def remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -348,18 +328,17 @@ async def remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except ValueError:
         await update.effective_message.reply_text("CHAT_ID должен быть числом.")
         return
-    conn = connect(db_path(context))
-    if not revoke_user(conn, chat_id):
+    with closing(connect(db_path(context))) as conn:
+        revoked = revoke_user(conn, chat_id)
+        if revoked:
+            disable_targets_for_owner(conn, chat_id)
+    if not revoked:
         await update.effective_message.reply_text("Активный пользователь с таким CHAT_ID не найден.")
         return
-    disable_targets_for_owner(conn, chat_id)
     await update.effective_message.reply_text(
         f"Доступ пользователя {chat_id} закрыт. Его запросы остановлены, история сохранена."
     )
-    try:
-        await safe_send_message(context, chat_id, "Владелец закрыл доступ к боту.")
-    except TelegramError:
-        pass
+    await try_send_message(context, chat_id, "Владелец закрыл доступ к боту.")
 
 
 async def transfer_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -385,31 +364,31 @@ async def transfer_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.effective_message.reply_text("Админские запросы этой командой не переносятся.")
         return
 
-    conn = connect(db_path(context))
-    if not get_authorized_user(conn, source_chat_id):
-        await update.effective_message.reply_text("Исходный пользователь не найден среди подключенных.")
-        return
-    if not get_authorized_user(conn, destination_chat_id):
-        await update.effective_message.reply_text(
-            "Новый пользователь еще не подключен. Пусть сначала выполнит команду /start из приглашения."
-        )
-        return
+    with closing(connect(db_path(context))) as conn:
+        if not get_authorized_user(conn, source_chat_id):
+            await update.effective_message.reply_text("Исходный пользователь не найден среди подключенных.")
+            return
+        if not get_authorized_user(conn, destination_chat_id):
+            await update.effective_message.reply_text(
+                "Новый пользователь еще не подключен. Пусть сначала выполнит команду /start из приглашения."
+            )
+            return
 
-    source_targets = active_targets(conn, include_inactive=True, owner_chat_id=source_chat_id)
-    if not source_targets:
-        await update.effective_message.reply_text("У исходного пользователя нет запросов для переноса.")
-        return
-    if active_targets(conn, include_inactive=True, owner_chat_id=destination_chat_id):
-        await update.effective_message.reply_text(
-            "У нового пользователя уже есть запросы. Перенос остановлен, чтобы не создать дубликаты."
-        )
-        return
+        source_targets = active_targets(conn, include_inactive=True, owner_chat_id=source_chat_id)
+        if not source_targets:
+            await update.effective_message.reply_text("У исходного пользователя нет запросов для переноса.")
+            return
+        if active_targets(conn, include_inactive=True, owner_chat_id=destination_chat_id):
+            await update.effective_message.reply_text(
+                "У нового пользователя уже есть запросы. Перенос остановлен, чтобы не создать дубликаты."
+            )
+            return
 
-    try:
-        moved = transfer_targets_between_owners(conn, source_chat_id, destination_chat_id)
-    except ValueError as error:
-        await update.effective_message.reply_text(str(error))
-        return
+        try:
+            moved = transfer_targets_between_owners(conn, source_chat_id, destination_chat_id)
+        except ValueError as error:
+            await update.effective_message.reply_text(str(error))
+            return
 
     active_count = sum(target.active for target in source_targets)
     await update.effective_message.reply_text(
@@ -421,10 +400,7 @@ async def transfer_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         (source_chat_id, "Владелец перенес ваши запросы другому пользователю. В этом чате они больше не доступны."),
         (destination_chat_id, "Владелец перенес вам запросы. Их история и будущие автоотчеты уже доступны."),
     ):
-        try:
-            await safe_send_message(context, user_chat_id, text)
-        except TelegramError:
-            pass
+        await try_send_message(context, user_chat_id, text)
 
 
 async def audit_member_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -432,22 +408,22 @@ async def audit_member_command(update: Update, context: ContextTypes.DEFAULT_TYP
     message = update.effective_message
     if not chat or not message or is_admin_chat(context, chat.id):
         return
-    conn = connect(db_path(context))
-    if not get_authorized_user(conn, chat.id):
-        return
     user = update.effective_user
-    authorize_user(
-        conn,
-        chat.id,
-        username=user.username if user else "",
-        display_name=user.full_name if user else "",
-    )
+    with closing(connect(db_path(context))) as conn:
+        if not get_authorized_user(conn, chat.id):
+            return
+        authorize_user(
+            conn,
+            chat.id,
+            username=user.username if user else "",
+            display_name=user.full_name if user else "",
+        )
     admin_id = configured_admin_chat_id(context)
     if not admin_id:
         return
     label = user.full_name if user else str(chat.id)
     username = f" @{user.username}" if user and user.username else ""
-    await safe_send_message(
+    await try_send_message(
         context,
         admin_id,
         f"Команда пользователя {label}{username} (chat_id {chat.id}):\n{message.text or ''}",
@@ -472,15 +448,16 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_access(update, context):
         return
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
     chat_id = update.effective_chat.id
-    targets = visible_targets_for_chat(context, conn, chat_id, include_inactive=True)
+    with closing(connect(config.database_path)) as conn:
+        targets = visible_targets_for_chat(context, conn, chat_id, include_inactive=True)
+        member_count = len(active_authorized_users(conn))
     active_count = len([target for target in targets if target.active])
     wb_count = len([target for target in targets if target.marketplace == "wb"])
     ym_count = len([target for target in targets if target.marketplace == "ym"])
     users_line = ""
     if is_admin_chat(context, chat_id):
-        users_line = f"\nДопущенных пользователей: {1 + len(active_authorized_users(conn))}"
+        users_line = f"\nДопущенных пользователей: {1 + member_count}"
     await update.effective_message.reply_text(
         f"Карточек в базе: {len(targets)}\n"
         f"Wildberries: {wb_count}\n"
@@ -506,8 +483,8 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text(str(error))
         return
     target = replace(target, owner_chat_id=update.effective_chat.id)
-    conn = connect(db_path(context))
-    saved = upsert_target(conn, target)
+    with closing(connect(db_path(context))) as conn:
+        saved = upsert_target(conn, target)
     await update.effective_message.reply_text(
         f"Сохранено: id={saved.id}, площадка={saved.marketplace_label()}, карточка={saved.product_id()}"
     )
@@ -522,8 +499,8 @@ async def add_yandex(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.effective_message.reply_text(str(error))
         return
     target = replace(target, owner_chat_id=update.effective_chat.id)
-    conn = connect(db_path(context))
-    saved = upsert_target(conn, target)
+    with closing(connect(db_path(context))) as conn:
+        saved = upsert_target(conn, target)
     await update.effective_message.reply_text(
         f"Сохранено: id={saved.id}, площадка={saved.marketplace_label()}, карточка={saved.product_id()}"
     )
@@ -532,25 +509,38 @@ async def add_yandex(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def list_targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_access(update, context):
         return
-    conn = connect(db_path(context))
     chat_id = update.effective_chat.id
-    targets = visible_targets_for_chat(context, conn, chat_id)
+    with closing(connect(db_path(context))) as conn:
+        targets = visible_targets_for_chat(context, conn, chat_id)
     if not targets:
         await update.effective_message.reply_text("Активных карточек пока нет.")
         return
-    admin_id = configured_admin_chat_id(context)
+    await safe_send_message(
+        context,
+        chat_id,
+        format_target_list(targets, is_admin_chat(context, chat_id), configured_admin_chat_id(context)),
+    )
+
+
+def format_target_list(targets: list[ProductTarget], for_admin: bool, admin_id: int | None) -> str:
     lines = []
-    for target in targets[:50]:
+    for target in targets:
         owner = ""
-        if is_admin_chat(context, chat_id) and target.owner_chat_id not in {0, admin_id}:
+        if for_admin and target.owner_chat_id not in {0, admin_id}:
             owner = f" | пользователь {target.owner_chat_id}"
         lines.append(
             f"{target.id}: [{target.marketplace_label()}] {target.product_id() or '-'} | "
             f"{target.search_query}{owner}"
         )
-    if len(targets) > 50:
-        lines.append(f"...и еще {len(targets) - 50}")
-    await update.effective_message.reply_text("\n".join(lines))
+    groups = duplicate_target_groups(targets)
+    if groups:
+        lines.append("\nВозможные дубли (та же карточка и тот же запрос):")
+        for group in groups:
+            ids = ", ".join(str(target.id) for target in group)
+            owners = {target.owner_chat_id for target in group}
+            lines.append(f"• ID {ids}" + (" — у разных пользователей" if len(owners) > 1 else ""))
+        lines.append("Лишнюю запись можно убрать командой /delete ID, история сохранится.")
+    return "\n".join(lines)
 
 
 def target_by_number(
@@ -583,13 +573,13 @@ async def set_active_command(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await update.effective_message.reply_text("ID должен быть числом.")
         return
 
-    conn = connect(db_path(context))
-    target = target_by_number(context, conn, update.effective_chat.id, value)
+    with closing(connect(db_path(context))) as conn:
+        target = target_by_number(context, conn, update.effective_chat.id, value)
+        saved = set_target_active(conn, target.id, active) if target and target.id else None
     if not target or not target.id:
         await update.effective_message.reply_text("Карточка не найдена в базе.")
         return
 
-    saved = set_target_active(conn, target.id, active)
     status = "включена" if active else "выключена"
     await update.effective_message.reply_text(f"Запись {saved.id if saved else target.id} {status}: {target.search_query}")
 
@@ -615,9 +605,12 @@ async def delete_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.effective_message.reply_text("ID должен быть числом.")
         return
 
-    conn = connect(db_path(context))
-    target = get_target_by_id(conn, target_id)
-    if not target or not can_access_target(context, update.effective_chat.id, target):
+    with closing(connect(db_path(context))) as conn:
+        target = get_target_by_id(conn, target_id)
+        allowed = bool(target) and can_access_target(context, update.effective_chat.id, target)
+        if allowed and target.active:
+            set_target_active(conn, target_id, False)
+    if not allowed:
         await update.effective_message.reply_text("Запрос с таким id не найден в базе.")
         return
     if not target.active:
@@ -626,7 +619,6 @@ async def delete_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    set_target_active(conn, target_id, False)
     await update.effective_message.reply_text(
         f"Запрос удалён из ежедневного отслеживания: {target.search_query}\n"
         "Собранная история сохранена и останется на недельных и общих графиках до даты удаления."
@@ -645,16 +637,14 @@ async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except ValueError:
         await update.effective_message.reply_text("ID должен быть числом.")
         return
-    conn = connect(db_path(context))
-    target = target_by_number(context, conn, update.effective_chat.id, value)
+    with closing(connect(db_path(context))) as conn:
+        target = target_by_number(context, conn, update.effective_chat.id, value)
     if not target:
         await update.effective_message.reply_text("Карточка не найдена в базе.")
         return
     lock = check_lock(context)
     if lock.locked():
-        await update.effective_message.reply_text(
-            "Другая проверка уже выполняется. Дождись её результата и повтори команду."
-        )
+        await update.effective_message.reply_text(BUSY_TEXT)
         return
     config: Config = context.application.bot_data["config"]
     async with lock:
@@ -676,19 +666,19 @@ async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"Ошибка {target.marketplace_label()}: проверка аварийно остановлена. Попробуй ещё раз позже."
             )
             return
-        save_position_check(conn, analysis, check_source="manual")
+        with closing(connect(db_path(context))) as conn:
+            save_position_check(conn, analysis, check_source="manual")
         report = format_analysis(analysis)
-        await update.effective_message.reply_text(report, disable_web_page_preview=True)
+        await safe_send_message(context, update.effective_chat.id, report)
         if not is_admin_chat(context, update.effective_chat.id):
             user = update.effective_user
             label = user.full_name if user else str(update.effective_chat.id)
             admin_id = configured_admin_chat_id(context)
             if admin_id:
-                await safe_send_message(
+                await try_send_message(
                     context,
                     admin_id,
                     f"Ручная проверка пользователя {label} (chat_id {update.effective_chat.id}):\n\n{report}",
-                    disable_web_page_preview=True,
                 )
 
 
@@ -701,7 +691,7 @@ async def checkall(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def chart_path(context: ContextTypes.DEFAULT_TYPE, prefix: str, target: ProductTarget, suffix: str) -> Path:
     database_path = Path(db_path(context))
     reports_dir = database_path.parent / "reports"
-    raw_id = f"{target.marketplace}-{target.product_id() or target.id or target.sku or 'target'}"
+    raw_id = f"{target.marketplace}-{target.product_id() or target.sku or 'target'}-id{target.id or 0}"
     safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in raw_id)
     return reports_dir / f"{prefix}-{safe_id}-{suffix}.png"
 
@@ -710,11 +700,12 @@ def marketplace_report_path(
     context: ContextTypes.DEFAULT_TYPE,
     prefix: str,
     marketplace: str,
+    chat_id: int,
     suffix: str,
 ) -> Path:
     database_path = Path(db_path(context))
     reports_dir = database_path.parent / "reports"
-    return reports_dir / f"{prefix}-{marketplace}-{suffix}.pdf"
+    return reports_dir / f"{prefix}-{marketplace}-chat{chat_id}-{suffix}.pdf"
 
 
 def marketplace_series(
@@ -724,6 +715,7 @@ def marketplace_series(
     marketplace: str,
     start=None,
     end=None,
+    owners: dict[int, str] | None = None,
 ) -> list[PositionSeries]:
     result: list[PositionSeries] = []
     for target in targets:
@@ -737,8 +729,21 @@ def marketplace_series(
             end=end,
             check_source="auto",
         )
-        result.append(PositionSeries(target=target, points=points))
+        owner_label = (owners or {}).get(target.owner_chat_id, "")
+        result.append(PositionSeries(target=target, points=points, owner_label=owner_label))
     return result
+
+
+def admin_owner_labels(conn, targets: list[ProductTarget], admin_id: int) -> dict[int, str]:
+    names = user_labels(conn)
+    return {
+        target.owner_chat_id: (
+            "админ"
+            if target.owner_chat_id in {0, admin_id}
+            else f"{names.get(target.owner_chat_id, 'пользователь')} (chat_id {target.owner_chat_id})"
+        )
+        for target in targets
+    }
 
 
 async def send_marketplace_overview(
@@ -749,34 +754,39 @@ async def send_marketplace_overview(
     notify_if_empty: bool = True,
 ) -> bool:
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
-    targets = visible_targets_for_chat(context, conn, chat_id, include_inactive=True)
-    marketplace_targets = [target for target in targets if target.marketplace == marketplace]
     marketplace_label = "Яндекс Маркет" if marketplace == "ym" else "Wildberries"
-    if not marketplace_targets:
-        if notify_if_empty:
-            await safe_send_message(context, chat_id, f"Нет активных запросов для {marketplace_label}.")
-        return False
-
     if all_time:
-        series = marketplace_series(conn, marketplace_targets, config, marketplace)
-        output = marketplace_report_path(context, "stats", marketplace, "all-time-report")
-        period_title = "Статистика за все время"
         week_range = None
+        output = marketplace_report_path(context, "stats", marketplace, chat_id, "all-time-report")
+        period_title = "Статистика за все время"
         suffix = "за все время"
     else:
         week_range = current_week_range(config.timezone)
+        output = marketplace_report_path(context, "week", marketplace, chat_id, f"{week_range.key}-report")
+        period_title = f"Неделя {week_range.label()}"
+        suffix = "за текущую неделю"
+
+    with closing(connect(config.database_path)) as conn:
+        targets = visible_targets_for_chat(context, conn, chat_id, include_inactive=True)
+        marketplace_targets = [target for target in targets if target.marketplace == marketplace]
+        owners = (
+            admin_owner_labels(conn, marketplace_targets, chat_id)
+            if is_admin_chat(context, chat_id)
+            else None
+        )
         series = marketplace_series(
             conn,
             marketplace_targets,
             config,
             marketplace,
-            start=week_range.start,
-            end=week_range.end,
+            start=week_range.start if week_range else None,
+            end=week_range.end if week_range else None,
+            owners=owners,
         )
-        output = marketplace_report_path(context, "week", marketplace, f"{week_range.key}-report")
-        period_title = f"Неделя {week_range.label()}"
-        suffix = "за текущую неделю"
+    if not marketplace_targets:
+        if notify_if_empty:
+            await safe_send_message(context, chat_id, f"Нет активных запросов для {marketplace_label}.")
+        return False
 
     series = [item for item in series if item.target.active or item.points]
     if not series:
@@ -790,14 +800,9 @@ async def send_marketplace_overview(
             output,
             marketplace=marketplace,
             period_title=period_title,
-            max_search_pages=(
-                config.ym_apify_max_items
-                if marketplace == "ym" and config.apify_api_token
-                else config.ym_max_search_pages
-                if marketplace == "ym"
-                else config.wb_max_search_pages
-            ),
+            max_search_pages=search_depth(config, marketplace),
             week_range=week_range,
+            is_position_limit=uses_position_limit(config, marketplace),
         )
     except RuntimeError as error:
         await safe_send_message(context, chat_id, f"Не удалось построить график {marketplace_label}: {error}")
@@ -822,8 +827,8 @@ async def target_from_first_arg(update: Update, context: ContextTypes.DEFAULT_TY
     except ValueError:
         await update.effective_message.reply_text("ID должен быть числом.")
         return None
-    conn = connect(db_path(context))
-    target = target_by_number(context, conn, update.effective_chat.id, value)
+    with closing(connect(db_path(context))) as conn:
+        target = target_by_number(context, conn, update.effective_chat.id, value)
     if not target:
         await update.effective_message.reply_text("Карточка не найдена в базе.")
         return None
@@ -838,16 +843,16 @@ async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
     week_range = current_week_range(config.timezone)
-    points = load_position_history(
-        conn,
-        target,
-        config.timezone,
-        start=week_range.start,
-        end=week_range.end,
-        check_source="auto",
-    )
+    with closing(connect(config.database_path)) as conn:
+        points = load_position_history(
+            conn,
+            target,
+            config.timezone,
+            start=week_range.start,
+            end=week_range.end,
+            check_source="auto",
+        )
     output = chart_path(context, "week", target, week_range.key)
     try:
         render_week_position_chart(
@@ -855,7 +860,8 @@ async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             points,
             output,
             week_range,
-            max_search_pages=chart_limit_for_target(config, target),
+            max_search_pages=search_depth(config, target.marketplace),
+            is_position_limit=uses_position_limit(config, target.marketplace),
         )
     except RuntimeError as error:
         await update.effective_message.reply_text(f"Не удалось построить график: {error}")
@@ -884,23 +890,25 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await ensure_access(update, context):
         return
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
 
     if not context.args:
-        targets = visible_targets_for_chat(
-            context,
-            conn,
-            update.effective_chat.id,
-            include_inactive=True,
-        )
-        await safe_send_message(context, update.effective_chat.id, format_all_targets_summary(conn, targets, config.timezone))
+        with closing(connect(config.database_path)) as conn:
+            targets = visible_targets_for_chat(
+                context,
+                conn,
+                update.effective_chat.id,
+                include_inactive=True,
+            )
+            summary = format_all_targets_summary(conn, targets, config.timezone)
+        await safe_send_message(context, update.effective_chat.id, summary)
         return
 
     target = await target_from_first_arg(update, context, "stats")
     if not target:
         return
 
-    points = load_position_history(conn, target, config.timezone)
+    with closing(connect(config.database_path)) as conn:
+        points = load_position_history(conn, target, config.timezone)
     output = chart_path(context, "stats", target, "all-time")
     try:
         render_position_chart(
@@ -934,58 +942,34 @@ async def stats_yandex(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 def should_run_auto_report(conn, config: Config) -> bool:
+    """Read-only: the date is recorded by mark_auto_report_run once a run starts."""
     if config.report_interval_days <= 1:
         return True
-    today = datetime.now(config.timezone).date().isoformat()
     last = get_setting(conn, "last_auto_report_date")
     if not last:
-        set_setting(conn, "last_auto_report_date", today)
         return True
     try:
         last_date = datetime.fromisoformat(last).date()
     except ValueError:
-        set_setting(conn, "last_auto_report_date", today)
         return True
-    if (datetime.now(config.timezone).date() - last_date).days >= config.report_interval_days:
-        set_setting(conn, "last_auto_report_date", today)
-        return True
-    return False
+    return (datetime.now(config.timezone).date() - last_date).days >= config.report_interval_days
 
 
-async def run_checks_for_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int, auto: bool = False) -> None:
-    lock = check_lock(context)
-    if lock.locked():
-        if not auto:
-            await safe_send_message(
-                context,
-                chat_id,
-                "Другая проверка уже выполняется. Дождись её результата и повтори команду.",
-            )
-        else:
-            log.warning("Scheduled report skipped because another marketplace check is running")
-        return
-
-    async with lock:
-        await run_checks_for_chat_unlocked(context, chat_id, auto=auto)
+def mark_auto_report_run(conn, config: Config) -> None:
+    set_setting(conn, "last_auto_report_date", datetime.now(config.timezone).date().isoformat())
 
 
-async def run_checks_for_chat_unlocked(
+async def check_targets(
     context: ContextTypes.DEFAULT_TYPE,
-    chat_id: int,
-    auto: bool = False,
-) -> None:
+    conn,
+    targets: list[ProductTarget],
+    check_source: str,
+) -> tuple[list, list[CheckFailure]]:
+    """Check targets one by one; one client per marketplace shares its search cache."""
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
-    targets = visible_targets_for_chat(context, conn, chat_id)
-    if not targets:
-        await context.bot.send_message(chat_id=chat_id, text="Нет активных карточек для проверки.")
-        return
-
-    clients = {
-        "wb": wb_client(context),
-        "ym": ym_client(context),
-    }
+    clients = {"wb": wb_client(context), "ym": ym_client(context)}
     analyses = []
+    failures: list[CheckFailure] = []
     for target in targets:
         try:
             analysis = await asyncio.to_thread(
@@ -996,46 +980,153 @@ async def run_checks_for_chat_unlocked(
                 config.ym_check_timeout if target.marketplace == "ym" else 0,
             )
         except (WildberriesError, YandexMarketError) as error:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"Ошибка {target.marketplace_label()} для {target.search_query}: {error}",
-            )
+            log.warning("Check failed for target id=%s: %s", target.id, error)
+            failures.append(CheckFailure(target, str(error)))
             continue
         except Exception:
             log.exception("Unexpected marketplace check error for target id=%s", target.id)
-            await safe_send_message(
-                context,
-                chat_id,
-                f"Ошибка {target.marketplace_label()} для {target.search_query}: проверка аварийно остановлена.",
-            )
+            failures.append(CheckFailure(target, "проверка аварийно остановлена"))
             continue
-        save_position_check(conn, analysis, check_source="auto" if auto else "manual")
+        save_position_check(conn, analysis, check_source=check_source)
         analyses.append(analysis)
+        if analysis.incomplete:
+            failures.append(CheckFailure(target, "выдача проверена не полностью, позиция не сохранена"))
+    return analyses, failures
 
-    if analyses:
-        report_messages = format_full_report_messages(analyses)
-        for message in report_messages:
-            await safe_send_message(context, chat_id, message, disable_web_page_preview=True)
-        if not auto and not is_admin_chat(context, chat_id):
-            user_row = get_authorized_user(conn, chat_id)
-            label = str(
-                (user_row["display_name"] if user_row else "")
-                or (user_row["username"] if user_row else "")
-                or chat_id
-            )
-            admin_id = configured_admin_chat_id(context)
-            if admin_id:
-                await safe_send_message(
-                    context,
-                    admin_id,
-                    f"Ручной общий отчет пользователя {label} (chat_id {chat_id}):",
-                )
-                for message in report_messages:
-                    await safe_send_message(context, admin_id, message, disable_web_page_preview=True)
 
-    if auto:
-        await send_marketplace_overview(context, chat_id, "wb", notify_if_empty=False)
-        await send_marketplace_overview(context, chat_id, "ym", notify_if_empty=False)
+def format_check_failures(failures: list[CheckFailure]) -> str:
+    count = len(failures)
+    lines = [f"Не удалось определить позицию: {count} {plural_ru(count, 'запрос', 'запроса', 'запросов')}"]
+    grouped: dict[tuple[str, str], list[ProductTarget]] = {}
+    for failure in failures:
+        key = (failure.target.marketplace_label(), failure.reason)
+        grouped.setdefault(key, []).append(failure.target)
+    for (marketplace_label, reason), targets in grouped.items():
+        lines.append(f"\n{marketplace_label}: {reason}")
+        lines.extend(f"• ID {target.id}: {target.search_query}" for target in targets)
+    return "\n".join(lines)
+
+
+async def run_checks_for_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    lock = check_lock(context)
+    if lock.locked():
+        await safe_send_message(context, chat_id, BUSY_TEXT)
+        return
+    async with lock:
+        await run_checks_for_chat_unlocked(context, chat_id)
+
+
+async def run_checks_for_chat_unlocked(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    with closing(connect(db_path(context))) as conn:
+        targets = visible_targets_for_chat(context, conn, chat_id)
+        if not targets:
+            await safe_send_message(context, chat_id, "Нет активных карточек для проверки.")
+            return
+        analyses, failures = await check_targets(context, conn, targets, check_source="manual")
+        user_name = user_labels(conn).get(chat_id, str(chat_id))
+
+    messages = format_full_report_messages(analyses)
+    if failures:
+        messages.append(format_check_failures(failures))
+    for message in messages:
+        await safe_send_message(context, chat_id, message)
+
+    admin_id = configured_admin_chat_id(context)
+    if admin_id and not is_admin_chat(context, chat_id):
+        header = f"Ручной общий отчет пользователя {user_name} (chat_id {chat_id}):"
+        for message in [header, *messages]:
+            await try_send_message(context, admin_id, message)
+
+
+async def run_auto_report(context: ContextTypes.DEFAULT_TYPE, admin_id: int) -> None:
+    """The full daily cycle. The caller holds the check lock.
+
+    Every send is isolated: a user who blocked the bot must not stop the others.
+    """
+    with closing(connect(db_path(context))) as conn:
+        targets = active_targets(conn)
+        if not targets:
+            await try_send_message(context, admin_id, "Нет активных карточек для автоматической проверки.")
+            return
+        analyses, failures = await check_targets(context, conn, targets, check_source="auto")
+        users = [user for user in active_authorized_users(conn) if int(user["chat_id"]) != admin_id]
+
+    analyses_by_owner: dict[int, list] = {}
+    for analysis in analyses:
+        analyses_by_owner.setdefault(analysis.target.owner_chat_id or admin_id, []).append(analysis)
+
+    for message in format_full_report_messages(analyses_by_owner.get(admin_id, [])):
+        await try_send_message(context, admin_id, message)
+
+    for user in users:
+        member_id = int(user["chat_id"])
+        messages = format_full_report_messages(analyses_by_owner.get(member_id, []))
+        if messages:
+            label = str(user["display_name"] or user["username"] or member_id)
+            await try_send_message(context, admin_id, f"Автоотчет пользователя {label} (chat_id {member_id}):")
+        for message in messages:
+            await try_send_message(context, admin_id, message)
+            await try_send_message(context, member_id, message)
+
+    if failures:
+        await try_send_message(context, admin_id, format_check_failures(failures))
+    for user in users:
+        member_id = int(user["chat_id"])
+        own = [failure for failure in failures if failure.target.owner_chat_id == member_id]
+        if own:
+            await try_send_message(context, member_id, format_check_failures(own))
+
+    await try_send_overviews(context, admin_id)
+    for user in users:
+        member_id = int(user["chat_id"])
+        if analyses_by_owner.get(member_id):
+            await try_send_overviews(context, member_id)
+
+
+async def try_send_overviews(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    for marketplace in ("wb", "ym"):
+        try:
+            await send_marketplace_overview(context, chat_id, marketplace, notify_if_empty=False)
+        except TelegramError as error:
+            log.warning("Could not send %s PDF to chat_id=%s: %s", marketplace, chat_id, error)
+        except Exception:
+            log.exception("Could not build %s PDF for chat_id=%s", marketplace, chat_id)
+
+
+def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
+    """Split on line breaks; only a single over-long line is cut mid-way."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            chunks.append(current)
+            chunks.append(line[:limit])
+            current, line = "", line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    chunks.append(current)
+    return [chunk for chunk in chunks if chunk.strip()]
+
+
+async def _send_with_retry(send) -> None:
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            await send()
+            return
+        except RetryAfter as error:
+            if attempt >= SEND_ATTEMPTS:
+                raise
+            await asyncio.sleep(float(error.retry_after or 3) + 0.5)
+        except BadRequest:  # a NetworkError subclass that never succeeds on retry
+            raise
+        except (TimedOut, NetworkError):
+            if attempt >= SEND_ATTEMPTS:
+                raise
+            await asyncio.sleep(1.5 * attempt)
 
 
 async def safe_send_message(
@@ -1043,24 +1134,25 @@ async def safe_send_message(
     chat_id: int,
     text: str,
     disable_web_page_preview: bool = True,
-    retries: int = 3,
 ) -> None:
-    for attempt in range(1, retries + 1):
-        try:
-            await context.bot.send_message(
+    for chunk in split_message(text):
+        await _send_with_retry(
+            lambda: context.bot.send_message(
                 chat_id=chat_id,
-                text=text[:3900],
+                text=chunk,
                 disable_web_page_preview=disable_web_page_preview,
             )
-            return
-        except RetryAfter as error:
-            await asyncio.sleep(float(error.retry_after or 3) + 0.5)
-        except (TimedOut, NetworkError):
-            if attempt >= retries:
-                raise
-            await asyncio.sleep(1.5 * attempt)
-        except TelegramError:
-            raise
+        )
+
+
+async def try_send_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str) -> bool:
+    """For notifications whose failure must not break the surrounding work."""
+    try:
+        await safe_send_message(context, chat_id, text)
+    except TelegramError as error:
+        log.warning("Could not send a message to chat_id=%s: %s", chat_id, error)
+        return False
+    return True
 
 
 async def safe_send_photo(
@@ -1068,21 +1160,12 @@ async def safe_send_photo(
     chat_id: int,
     path: Path,
     caption: str = "",
-    retries: int = 3,
 ) -> None:
-    for attempt in range(1, retries + 1):
-        try:
-            with path.open("rb") as photo:
-                await context.bot.send_photo(chat_id=chat_id, photo=photo, caption=caption[:1000])
-            return
-        except RetryAfter as error:
-            await asyncio.sleep(float(error.retry_after or 3) + 0.5)
-        except (TimedOut, NetworkError):
-            if attempt >= retries:
-                raise
-            await asyncio.sleep(1.5 * attempt)
-        except TelegramError:
-            raise
+    async def send() -> None:
+        with path.open("rb") as photo:
+            await context.bot.send_photo(chat_id=chat_id, photo=photo, caption=caption[:1000])
+
+    await _send_with_retry(send)
 
 
 async def safe_send_document(
@@ -1090,106 +1173,61 @@ async def safe_send_document(
     chat_id: int,
     path: Path,
     caption: str = "",
-    retries: int = 3,
 ) -> None:
-    for attempt in range(1, retries + 1):
-        try:
-            with path.open("rb") as document:
-                await context.bot.send_document(
-                    chat_id=chat_id,
-                    document=document,
-                    caption=caption[:1000],
-                    filename=path.name,
-                )
-            return
-        except RetryAfter as error:
-            await asyncio.sleep(float(error.retry_after or 3) + 0.5)
-        except (TimedOut, NetworkError):
-            if attempt >= retries:
-                raise
-            await asyncio.sleep(1.5 * attempt)
-        except TelegramError:
-            raise
+    async def send() -> None:
+        with path.open("rb") as document:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                caption=caption[:1000],
+                filename=path.name,
+            )
+
+    await _send_with_retry(send)
 
 
 async def scheduled_report(context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.application.bot_data["config"]
-    conn = connect(config.database_path)
     admin_id = configured_admin_chat_id(context)
     if not admin_id:
         log.info("No admin chat id yet; scheduled report skipped")
-        return
-    if not should_run_auto_report(conn, config):
         return
 
     lock = check_lock(context)
     if lock.locked():
         log.warning("Scheduled report skipped because another marketplace check is running")
+        with closing(connect(config.database_path)) as conn:
+            due = should_run_auto_report(conn, config)
+        if due:
+            await try_send_message(
+                context,
+                admin_id,
+                "Автоотчет пропущен: в это время шла другая проверка. Запусти его командой /runreport.",
+            )
         return
 
     async with lock:
-        targets = active_targets(conn)
-        if not targets:
-            await safe_send_message(context, admin_id, "Нет активных карточек для автоматической проверки.")
-            return
+        with closing(connect(config.database_path)) as conn:
+            if not should_run_auto_report(conn, config):
+                return
+            if active_targets(conn):
+                mark_auto_report_run(conn, config)
+        await run_auto_report(context, admin_id)
 
-        clients = {"wb": wb_client(context), "ym": ym_client(context)}
-        analyses_by_owner: dict[int, list] = {}
-        for target in targets:
-            owner_id = target.owner_chat_id or admin_id
-            try:
-                analysis = await asyncio.to_thread(
-                    analyze_target_bounded,
-                    target,
-                    clients[target.marketplace],
-                    max_pages_for_target(config, target),
-                    config.ym_check_timeout if target.marketplace == "ym" else 0,
-                )
-            except (WildberriesError, YandexMarketError) as error:
-                text = f"Ошибка {target.marketplace_label()} для {target.search_query}: {error}"
-                await safe_send_message(context, admin_id, text)
-                if owner_id != admin_id:
-                    await safe_send_message(context, owner_id, text)
-                continue
-            except Exception:
-                log.exception("Unexpected scheduled check error for target id=%s", target.id)
-                text = (
-                    f"Ошибка {target.marketplace_label()} для {target.search_query}: "
-                    "проверка аварийно остановлена."
-                )
-                await safe_send_message(context, admin_id, text)
-                if owner_id != admin_id:
-                    await safe_send_message(context, owner_id, text)
-                continue
-            save_position_check(conn, analysis, check_source="auto")
-            analyses_by_owner.setdefault(owner_id, []).append(analysis)
 
-        owner_analyses = analyses_by_owner.get(admin_id, [])
-        if owner_analyses:
-            for message in format_full_report_messages(owner_analyses):
-                await safe_send_message(context, admin_id, message, disable_web_page_preview=True)
-
-        for user in active_authorized_users(conn):
-            member_id = int(user["chat_id"])
-            member_analyses = analyses_by_owner.get(member_id, [])
-            if member_analyses:
-                label = str(user["display_name"] or user["username"] or member_id)
-                await safe_send_message(
-                    context,
-                    admin_id,
-                    f"Автоотчет пользователя {label} (chat_id {member_id}):",
-                )
-            for message in format_full_report_messages(member_analyses):
-                await safe_send_message(context, admin_id, message, disable_web_page_preview=True)
-                await safe_send_message(context, member_id, message, disable_web_page_preview=True)
-
-        await send_marketplace_overview(context, admin_id, "wb", notify_if_empty=False)
-        await send_marketplace_overview(context, admin_id, "ym", notify_if_empty=False)
-        for user in active_authorized_users(conn):
-            member_id = int(user["chat_id"])
-            if analyses_by_owner.get(member_id):
-                await send_marketplace_overview(context, member_id, "wb", notify_if_empty=False)
-                await send_marketplace_overview(context, member_id, "ym", notify_if_empty=False)
+async def runreport(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Re-run the automatic report by hand; the schedule itself is not shifted."""
+    if not await ensure_admin(update, context):
+        return
+    lock = check_lock(context)
+    if lock.locked():
+        await update.effective_message.reply_text(BUSY_TEXT)
+        return
+    async with lock:
+        await update.effective_message.reply_text(
+            "Запускаю полный автоотчет по всем пользователям. Это может занять несколько минут."
+        )
+        await run_auto_report(context, update.effective_chat.id)
 
 
 def schedule_reports(app: Application, config: Config) -> None:
@@ -1206,11 +1244,10 @@ def main() -> None:
     config = get_config(require_telegram=True)
     app = Application.builder().token(config.telegram_token).build()
     app.bot_data["config"] = config
-    conn = connect(config.database_path)
-    admin_id = config.admin_chat_id or get_setting(conn, "admin_chat_id")
-    if admin_id:
-        claim_unowned_targets(conn, int(admin_id))
-    conn.close()
+    with closing(connect(config.database_path)) as conn:
+        admin_id = config.admin_chat_id or get_setting(conn, "admin_chat_id")
+        if admin_id:
+            claim_unowned_targets(conn, int(admin_id))
 
     app.add_handler(MessageHandler(filters.COMMAND, audit_member_command), group=-1)
     app.add_handler(CommandHandler("start", start))
@@ -1228,6 +1265,7 @@ def main() -> None:
     app.add_handler(CommandHandler("delete", delete_query))
     app.add_handler(CommandHandler("check", check))
     app.add_handler(CommandHandler("checkall", checkall))
+    app.add_handler(CommandHandler("runreport", runreport))
     app.add_handler(CommandHandler("week", week))
     app.add_handler(CommandHandler("weekwb", week_wb))
     app.add_handler(CommandHandler("weekym", week_yandex))

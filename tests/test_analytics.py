@@ -12,7 +12,14 @@ from wb_position_bot.analytics import (
     PositionPoint,
     PositionSeries,
     _font,
+    _position_axis_max,
+    cover_cards,
+    cover_pages_note,
     current_week_range,
+    missing_legend_text,
+    pdf_page_subtitle,
+    plural_ru,
+    week_status,
     load_position_history,
     render_marketplace_legend_chart,
     render_marketplace_report_pdf,
@@ -23,6 +30,67 @@ from wb_position_bot.analytics import (
 )
 from wb_position_bot.db import active_targets, connect, set_target_active, upsert_target
 from wb_position_bot.models import ProductTarget
+
+
+def point(day: int, position: int | None) -> PositionPoint:
+    return PositionPoint(datetime(2026, 5, day, 9, 0, tzinfo=ZoneInfo("Europe/Kyiv")), position, "q")
+
+
+class WeeklyStatusTest(unittest.TestCase):
+    def test_found_status_shows_latest_and_best(self):
+        status = week_status([point(25, 2), point(26, 5), None], "ym", 20, False)
+
+        self.assertEqual((status.kind, status.title), ("found", "Позиция: #5"))
+        self.assertEqual(status.lines, ("Последняя проверка: 26.05", "Лучшая за неделю: #2"))
+
+    def test_missing_status_names_pages_or_positions(self):
+        pages = week_status([point(25, 1), point(26, None)], "ym", 20, False)
+        positions = week_status([point(26, None)], "ym", 50, True)
+
+        self.assertEqual((pages.kind, pages.title), ("missing", "Не найдена"))
+        self.assertEqual(pages.lines[0], "на первых 20 страницах")
+        self.assertEqual(positions.lines[0], "среди первых 50 позиций")
+
+    def test_week_without_checks_is_neutral(self):
+        status = week_status([None] * 7, "ym", 20, False)
+
+        self.assertEqual((status.kind, status.title), ("empty", "Нет данных"))
+
+    def test_legend_under_the_chart(self):
+        self.assertIn("на первых 3 страницах WB", missing_legend_text("wb", 3, False))
+        self.assertIn("среди первых 20 позиций Яндекс Маркета", missing_legend_text("ym", 20, True))
+
+    def test_position_eight_is_not_on_the_open_ended_line(self):
+        self.assertEqual(_position_axis_max([7]), 8)
+        self.assertEqual(_position_axis_max([8]), 9)
+        self.assertEqual(_position_axis_max([23]), 24)
+
+
+class PdfCoverTest(unittest.TestCase):
+    def test_russian_plurals(self):
+        forms = ("страница", "страницы", "страниц")
+        expected = {1: 0, 2: 1, 4: 1, 5: 2, 11: 2, 12: 2, 21: 0, 22: 1, 27: 2, 111: 2}
+
+        for number, index in expected.items():
+            self.assertEqual(plural_ru(number, *forms), forms[index], number)
+
+    def test_pages_note(self):
+        self.assertIn("4 страницы: сводка и 3 отдельных графика", cover_pages_note(3, 0))
+        self.assertIn("2 страницы: сводка и 1 отдельный график", cover_pages_note(1, 0))
+        self.assertIn("27 страниц: сводка и 26 отдельных графиков", cover_pages_note(26, 7))
+
+    def test_counters_include_unchecked_and_add_up(self):
+        series = [PositionSeries(ProductTarget(id=index, search_query="q"), []) for index in range(26)]
+        series[:7] = [PositionSeries(item.target, [point(26, 1)]) for item in series[:7]]
+
+        values = [value for value, _ in cover_cards(series)]
+
+        self.assertEqual(values, ["26", "7", "0", "19", "#1"])
+
+    def test_page_subtitle_shows_record_and_owner(self):
+        item = PositionSeries(ProductTarget(id=7, search_query="q"), [], owner_label="админ")
+
+        self.assertEqual(pdf_page_subtitle("Неделя", item), "Неделя | ID записи: 7 | владелец: админ")
 
 
 class AnalyticsTest(unittest.TestCase):

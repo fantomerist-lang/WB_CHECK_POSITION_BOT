@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from typing import Protocol
 
 from .models import PositionAnalysis, ProductTarget, SearchResultItem, utc_now_iso
+from .wildberries import WildberriesError
+from .yandex_market import YandexMarketError
+
+
+log = logging.getLogger(__name__)
 
 
 class SearchClient(Protocol):
@@ -64,9 +70,18 @@ def analyze_target(
     rank = 0
     seen_items: set[str] = set()
     pages_checked = 0
+    page_error = ""
 
     for page in range(1, max(max_pages, 1) + 1):
-        products = client.search(query, page=page)
+        try:
+            products = client.search(query, page=page)
+        except (WildberriesError, YandexMarketError) as error:
+            if page == 1:
+                raise
+            # Keep the top-5 we already have instead of losing the whole check.
+            log.warning("Search page %s failed for target id=%s: %s", page, target.id, error)
+            page_error = str(error)
+            break
         pages_checked = page
         if not products:
             if page > 1:
@@ -95,7 +110,13 @@ def analyze_target(
     scope_formatter = getattr(client, "not_found_scope", None)
     if callable(scope_formatter):
         search_scope = str(scope_formatter(pages_checked, rank))
-    if own_item is None:
+    incomplete = bool(page_error) and own_item is None
+    if incomplete:
+        warnings.append(
+            f"Выдача проверена не полностью: страница {pages_checked + 1} не загрузилась "
+            f"({page_error}). Позиция не определена и в историю не записана."
+        )
+    elif own_item is None:
         warnings.append(f"Своя карточка не найдена {search_scope}.")
 
     return PositionAnalysis(
@@ -109,4 +130,5 @@ def analyze_target(
         pages_checked=pages_checked,
         warnings=warnings,
         search_scope=search_scope,
+        incomplete=incomplete,
     )

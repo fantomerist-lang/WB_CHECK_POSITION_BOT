@@ -23,6 +23,15 @@ class PositionPoint:
 class PositionSeries:
     target: ProductTarget
     points: list[PositionPoint]
+    # Filled only for the admin report, where several users' records are mixed.
+    owner_label: str = ""
+
+
+@dataclass(frozen=True)
+class WeekStatus:
+    kind: str  # "found" | "missing" | "empty"
+    title: str
+    lines: tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -139,6 +148,63 @@ def summarize_history(points: list[PositionPoint]) -> HistorySummary:
     )
 
 
+def plural_ru(count: int, one: str, few: str, many: str) -> str:
+    """Russian noun form for a number: 1 страница, 2 страницы, 5 страниц."""
+    number = abs(int(count))
+    if number % 10 == 1 and number % 100 != 11:
+        return one
+    if 2 <= number % 10 <= 4 and not 12 <= number % 100 <= 14:
+        return few
+    return many
+
+
+def search_depth_text(depth: int, is_position_limit: bool) -> str:
+    if is_position_limit:
+        return f"среди первых {depth} {plural_ru(depth, 'позиции', 'позиций', 'позиций')}"
+    if depth == 1:
+        return "на первой странице"
+    return f"на первых {depth} {plural_ru(depth, 'странице', 'страницах', 'страницах')}"
+
+
+def week_status(
+    day_points: list[PositionPoint | None],
+    marketplace: str,
+    max_search_pages: int,
+    is_position_limit: bool,
+) -> WeekStatus:
+    """What the top-right box of a weekly chart says: the latest automatic check."""
+    checked = [point for point in day_points if point is not None]
+    if not checked:
+        return WeekStatus("empty", "Нет данных", ("Автопроверок за эту неделю", "еще не было"))
+    latest = checked[-1]
+    if latest.position is not None:
+        best = min(point.position for point in checked if point.position is not None)
+        return WeekStatus(
+            "found",
+            f"Позиция: #{latest.position}",
+            (f"Последняя проверка: {latest.checked_at:%d.%m}", f"Лучшая за неделю: #{best}"),
+        )
+    return WeekStatus(
+        "missing",
+        "Не найдена",
+        (
+            search_depth_text(max_search_pages, is_position_limit),
+            f"{_marketplace_genitive(marketplace)} · {latest.checked_at:%d.%m}",
+        ),
+    )
+
+
+def missing_legend_text(marketplace: str, max_search_pages: int, is_position_limit: bool) -> str:
+    return (
+        f"Крестик = карточка не найдена {search_depth_text(max_search_pages, is_position_limit)} "
+        f"{_marketplace_genitive(marketplace)}."
+    )
+
+
+def _marketplace_genitive(marketplace: str) -> str:
+    return "Яндекс Маркета" if marketplace == "ym" else "WB"
+
+
 def position_label(value: int | None) -> str:
     return f"#{value}" if value is not None else "не найдена"
 
@@ -225,7 +291,7 @@ def render_position_chart(
     font_tiny = _font(18)
 
     draw.text((52, 34), title, fill=ink, font=font_bold)
-    draw.text((54, 82), subtitle, fill=muted, font=font_small)
+    draw.text((54, 82), _fit_text(draw, subtitle, font_small, width - 108), fill=muted, font=font_small)
 
     summary = summarize_history(points)
     _draw_pill(draw, (54, 124), f"Последняя {position_label(summary.last_position)}", point_color, font_small)
@@ -293,6 +359,7 @@ def render_marketplace_report_pdf(
     period_title: str,
     max_search_pages: int,
     week_range: WeekRange | None = None,
+    is_position_limit: bool = False,
 ) -> Path:
     """Create a readable PDF with one full-size position chart per query.
 
@@ -316,6 +383,7 @@ def render_marketplace_report_pdf(
                     chart_path,
                     week_range,
                     max_search_pages=max_search_pages,
+                    is_position_limit=is_position_limit,
                 )
             else:
                 render_position_chart(
@@ -332,7 +400,7 @@ def render_marketplace_report_pdf(
                 _render_marketplace_pdf_chart_page(
                     chart_path,
                     marketplace_label,
-                    period_title,
+                    pdf_page_subtitle(period_title, item),
                     index,
                     len(series),
                 )
@@ -376,29 +444,20 @@ def _render_marketplace_pdf_cover(
         font=_font(20),
     )
 
-    latest_points = [item.points[-1] for item in series if item.points]
-    found_latest = [point for point in latest_points if point.position is not None]
     total_checks = sum(len(item.points) for item in series)
-    best_position = min((point.position for point in found_latest), default=None)
-    cards = [
-        (str(len(series)), "поисковых запросов"),
-        (str(len(found_latest)), "найдено в последней проверке"),
-        (str(len(latest_points) - len(found_latest)), "не найдено в последней проверке"),
-        (position_label(best_position), "лучшая текущая позиция"),
-    ]
     x = 64
-    for value, label in cards:
-        draw.rounded_rectangle((x, 350, x + 250, 512), radius=16, fill="#ffffff", outline=card_border, width=2)
-        draw.text((x + 26, 382), value, fill=blue, font=_font(38, bold=True))
-        _draw_pdf_wrapped_text(draw, (x + 26, 442), label, 202, _font(17), muted, line_spacing=6)
-        x += 273
+    for value, label in cover_cards(series):
+        draw.rounded_rectangle((x, 350, x + 202, 530), radius=16, fill="#ffffff", outline=card_border, width=2)
+        draw.text((x + 20, 378), value, fill=blue, font=_font(38, bold=True))
+        _draw_pdf_wrapped_text(draw, (x + 20, 438), label, 166, _font(17), muted, line_spacing=6)
+        x += 217
 
     draw.text((64, 580), "Как читать отчет", fill=ink, font=_font(28, bold=True))
     notes = [
         "На каждой следующей странице только один запрос и один график, поэтому линии не пересекаются.",
         "Точка означает найденную позицию. Чем ближе к #1, тем лучше результат.",
         "Крестик означает, что карточка не найдена в пределах проверяемой выдачи за этот день.",
-        f"В документе {len(series) + 1} страниц: сводка и {len(series)} отдельных графиков. Всего сохранено проверок: {total_checks}.",
+        cover_pages_note(len(series), total_checks),
     ]
     y = 630
     for note in notes:
@@ -409,10 +468,41 @@ def _render_marketplace_pdf_cover(
     return image
 
 
+def cover_cards(series: list[PositionSeries]) -> list[tuple[str, str]]:
+    """Summary numbers; found + not found + unchecked always equals the query count."""
+    latest_points = [item.points[-1] for item in series if item.points]
+    found = [point.position for point in latest_points if point.position is not None]
+    return [
+        (str(len(series)), plural_ru(len(series), "поисковый запрос", "поисковых запроса", "поисковых запросов")),
+        (str(len(found)), "найдено в последней проверке"),
+        (str(len(latest_points) - len(found)), "не найдено в последней проверке"),
+        (str(len(series) - len(latest_points)), "без проверок за период"),
+        (f"#{min(found)}" if found else "-", "лучшая текущая позиция"),
+    ]
+
+
+def cover_pages_note(query_count: int, total_checks: int) -> str:
+    pages = query_count + 1
+    return (
+        f"В документе {pages} {plural_ru(pages, 'страница', 'страницы', 'страниц')}: сводка и "
+        f"{query_count} {plural_ru(query_count, 'отдельный график', 'отдельных графика', 'отдельных графиков')}. "
+        f"Всего сохранено проверок: {total_checks}."
+    )
+
+
+def pdf_page_subtitle(period_title: str, item: PositionSeries) -> str:
+    parts = [period_title]
+    if item.target.id:
+        parts.append(f"ID записи: {item.target.id}")
+    if item.owner_label:
+        parts.append(f"владелец: {item.owner_label}")
+    return " | ".join(parts)
+
+
 def _render_marketplace_pdf_chart_page(
     chart_path: Path,
     marketplace_label: str,
-    period_title: str,
+    subtitle: str,
     index: int,
     total: int,
 ) -> Image.Image:
@@ -425,7 +515,7 @@ def _render_marketplace_pdf_chart_page(
         fill="#102033",
         font=_font(26, bold=True),
     )
-    draw.text((50, 74), period_title, fill="#64748b", font=_font(17))
+    draw.text((50, 74), _fit_text(draw, subtitle, _font(17), width - 100), fill="#64748b", font=_font(17))
     with Image.open(chart_path) as chart:
         chart = chart.convert("RGB")
         chart.thumbnail((1100, 642), Image.Resampling.LANCZOS)
@@ -484,6 +574,7 @@ def render_week_position_chart(
     max_search_pages: int = 20,
     width: int = 1200,
     height: int = 700,
+    is_position_limit: bool = False,
 ) -> Path:
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -505,6 +596,7 @@ def render_week_position_chart(
     font_small = _font(18)
     font_tiny = _font(14)
     font_note = _font(13)
+    day_points = _latest_points_by_weekday(points, week_range)
 
     note_box = (842, 70, width - 62, 158)
     left_margin = 54
@@ -513,20 +605,20 @@ def render_week_position_chart(
     title = f"Позиция карточки фирмы {supplier} на {marketplace_name} за неделю"
     title_font = _fit_font(draw, title, 38, 26, width - left_margin * 2, bold=True)
     draw.text((left_margin, 28), title, fill=ink, font=title_font)
-    draw.text((left_margin, 92), f"Запрос: {target.search_query}", fill=muted, font=font_subtitle)
-    draw.text((left_margin, 123), f"Карточка: {target.label()} | {week_range.label()}", fill=muted, font=font_subtitle)
+    subtitle_width = note_box[0] - left_margin - 16
+    for y, text in (
+        (92, f"Запрос: {target.search_query}"),
+        (123, f"Карточка: {target.label()} | {week_range.label()}"),
+    ):
+        draw.text((left_margin, y), _fit_text(draw, text, font_subtitle, subtitle_width), fill=muted, font=font_subtitle)
 
-    _draw_explanation_note(
+    _draw_status_note(
         draw,
         note_box,
-        max_search_pages,
-        "Яндекс Маркета" if target.marketplace == "ym" else "WB",
-        red,
-        red_border,
+        week_status(day_points, target.marketplace, max_search_pages, is_position_limit),
         ink,
         font_small,
         font_note,
-        position_limit=target.marketplace == "ym",
     )
     _draw_pill(draw, (54, 160), "точка = позиция", point_color, font_small)
     _draw_pill(draw, (274, 160), "крестик = не найдена", red, font_small)
@@ -538,14 +630,20 @@ def render_week_position_chart(
         anchor="lm",
     )
 
-    left, top, right, bottom = 92, 235, width - 70, height - 98
+    left, top, right, bottom = 92, 235, width - 70, height - 112
     draw.rounded_rectangle((left, top, right, bottom), radius=10, fill="#ffffff", outline="#cbd5e1", width=2)
 
-    day_points = _latest_points_by_weekday(points, week_range)
     found_positions = [point.position for point in day_points if point and point.position is not None]
-    y_max = max(8, max(found_positions, default=0))
+    y_max = _position_axis_max(found_positions)
 
     _draw_week_grid(draw, left, top, right, bottom, week_range, y_max, grid, muted, font_small, font_tiny)
+
+    footer = (
+        missing_legend_text(target.marketplace, max_search_pages, is_position_limit),
+        "График строится только по автоматическим проверкам. Ручные /check в неделю не попадают.",
+    )
+    for y, text in zip((height - 40, height - 20), footer):
+        draw.text((left, y), text, fill=muted, font=font_tiny)
 
     if not any(day_points):
         message = "Пока нет автоматических проверок за эту неделю"
@@ -581,13 +679,6 @@ def render_week_position_chart(
     for x, y, position in point_marks:
         draw.ellipse((x - 7, y - 7, x + 7, y + 7), fill=point_color, outline="#ffffff", width=2)
         _draw_position_tag(draw, x, y, position, point_color, font_label, top, bottom)
-
-    draw.text(
-        (left, height - 24),
-        "График строится только по автоматическим проверкам. Ручные /check в неделю не попадают.",
-        fill=muted,
-        font=font_tiny,
-    )
 
     image.save(output)
     return output
@@ -723,6 +814,7 @@ def render_marketplace_overview_chart(
     height: int = 900,
     show_legend: bool = True,
     show_point_labels: bool = True,
+    is_position_limit: bool = False,
 ) -> Path:
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -775,7 +867,7 @@ def render_marketplace_overview_chart(
 
     all_points = [point for item in series for point in item.points]
     found_positions = [point.position for point in all_points if point.position is not None]
-    y_max = max(8, max(found_positions, default=0))
+    y_max = _position_axis_max(found_positions)
 
     if weekly and x_start and x_end:
         week_range = WeekRange(x_start, x_end)
@@ -866,11 +958,8 @@ def render_marketplace_overview_chart(
             _draw_resolved_last_labels(draw, last_labels, point_font, chart_top, bottom)
 
     limit_text = (
-        f"Цвет = поисковый запрос. Крестик = карточка не найдена среди первых "
-        f"{max_search_pages} позиций."
-        if marketplace == "ym"
-        else f"Цвет = поисковый запрос. Крестик = карточка не найдена на первых "
-        f"{max_search_pages} страницах."
+        "Цвет = поисковый запрос. "
+        + missing_legend_text(marketplace, max_search_pages, is_position_limit)
     )
     draw.text(
         (left, height - 30),
@@ -921,6 +1010,19 @@ def _fit_font(
         if box[2] - box[0] <= max_width:
             return candidate
     return _font(minimum_size, bold=bold)
+
+
+def _fit_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> str:
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    while text and draw.textlength(text + "…", font=font) > max_width:
+        text = text[:-1]
+    return text.rstrip() + "…"
 
 
 def _font_supports_cyrillic(font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> bool:
@@ -1002,39 +1104,24 @@ def _draw_x_grid(
         draw.text((x - 35, bottom + 10), tick.strftime("%d.%m"), fill=muted, font=font)
 
 
-def _draw_explanation_note(
+def _draw_status_note(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
-    max_search_pages: int,
-    marketplace_name: str,
-    red: str,
-    border: str,
+    status: WeekStatus,
     ink: str,
     font_title: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     font_body: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-    position_limit: bool = False,
 ) -> None:
-    draw.rounded_rectangle(box, radius=12, fill="#fff8f1", outline=border, width=2)
+    fill, border, accent = {
+        "found": ("#f0fdf4", "#22c55e", "#15803d"),
+        "missing": ("#fff8f1", "#f97316", "#c2410c"),
+        "empty": ("#f1f5f9", "#94a3b8", "#475569"),
+    }[status.kind]
+    draw.rounded_rectangle(box, radius=12, fill=fill, outline=border, width=2)
     center_x = (box[0] + box[2]) / 2
-    draw.text((center_x, box[1] + 18), "Не найдена", fill=red, font=font_title, anchor="mm")
-    draw.text(
-        (center_x, box[1] + 45),
-        "Карточка не найдена среди первых" if position_limit else "Карточка не найдена на первых",
-        fill=ink,
-        font=font_body,
-        anchor="mm",
-    )
-    draw.text(
-        (center_x, box[1] + 65),
-        (
-            f"{max_search_pages} позиций {marketplace_name}"
-            if position_limit
-            else f"{max_search_pages} страницах {marketplace_name}"
-        ),
-        fill=ink,
-        font=font_body,
-        anchor="mm",
-    )
+    draw.text((center_x, box[1] + 20), status.title, fill=accent, font=font_title, anchor="mm")
+    for offset, text in zip((46, 66), status.lines):
+        draw.text((center_x, box[1] + offset), text, fill=ink, font=font_body, anchor="mm")
 
 
 def _latest_points_by_weekday(points: list[PositionPoint], week_range: WeekRange) -> list[PositionPoint | None]:
@@ -1114,13 +1201,24 @@ def _draw_overview_x_grid(
         draw.text((x, bottom + 25), tick.strftime("%d.%m.%y"), fill=muted, font=font, anchor="mm")
 
 
+def _position_axis_max(found_positions: list[int]) -> int:
+    """Keep the bottom "#N+" line strictly below every real point."""
+    highest = max(found_positions, default=0)
+    return highest + 1 if highest >= 8 else 8
+
+
 def _week_position_ticks(y_max: int) -> list[int]:
     if y_max <= 8:
         return list(range(1, 9))
     if y_max <= 12:
         return list(range(1, y_max + 1))
-    ticks = {1, 2, 3, max(4, y_max // 4), max(5, y_max // 2), max(6, (y_max * 3) // 4), y_max}
-    return sorted(ticks)
+    candidates = {2, 3, max(4, y_max // 4), max(5, y_max // 2), max(6, (y_max * 3) // 4)}
+    min_gap = (y_max - 1) / 18  # closer labels would be drawn on top of each other
+    ticks = [1]
+    for tick in sorted(candidates):
+        if tick - ticks[-1] >= min_gap and y_max - tick >= min_gap:
+            ticks.append(tick)
+    return ticks + [y_max]
 
 
 def _draw_missing_marker(

@@ -29,7 +29,10 @@ from wb_position_bot.target_parser import extract_yandex_product_id, parse_add_a
 from wb_position_bot.yandex_market import (
     YandexMarketClient,
     YandexMarketError,
+    extract_offer_to_osku,
+    extract_seller_names,
     parse_apify_search_items,
+    parse_market_price,
     parse_yandex_search_html,
 )
 
@@ -84,6 +87,133 @@ class StaticClient:
 
     def search(self, query: str, page: int = 1):
         return self.items if page == 1 else []
+
+
+class _Response:
+    def __init__(self, body: str):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.body.encode("utf-8")
+
+
+class _Opener:
+    def __init__(self, *bodies: str):
+        self.bodies = list(bodies)
+        self.user_agents = []
+
+    def open(self, request, timeout):
+        self.user_agents.append(request.get_header("User-agent"))
+        return _Response(self.bodies.pop(0))
+
+
+def direct_client(**extra) -> YandexMarketClient:
+    return YandexMarketClient(request_delay_seconds=0, request_delay_jitter_seconds=0, enrich_sellers=False, **extra)
+
+
+CAPTCHA_HTML = "<html><div class='smart-captcha'></div></html>"
+
+
+class YandexPriceTest(unittest.TestCase):
+    def test_micro_units_from_pending_cart_item(self):
+        html = '{"pendingCartItem":{"skuId":"1","offerId":"a","price":10470000000}}'
+
+        self.assertEqual(parse_yandex_search_html(html)[0].price, 10470.0)
+        self.assertEqual(parse_market_price(6330000000, allow_micro_units=True), 6330.0)
+        self.assertEqual(parse_market_price("30000000000", allow_micro_units=True), 30000.0)
+        self.assertEqual(parse_market_price(4545, allow_micro_units=True), 4545.0)
+
+    def test_apify_prices_in_both_formats(self):
+        rows = [{"oskuId": 1, "price": 8820000000}, {"oskuId": 2, "price": "10\u00a0470 ₽"}]
+
+        self.assertEqual([item.price for item in parse_apify_search_items(rows)], [8820.0, 10470.0])
+
+    def test_strings_and_dictionaries(self):
+        self.assertEqual(parse_market_price("10 470 ₽"), 10470.0)
+        self.assertEqual(parse_market_price("10\u202f470,50 руб."), 10470.5)
+        for key in ("value", "current", "discount", "price", "amount"):
+            self.assertEqual(parse_market_price({key: "1 200"}), 1200.0)
+        for junk in ("", "нет в наличии", "-15%", None, {}, True, 0):
+            self.assertIsNone(parse_market_price(junk))
+
+
+class YandexDirectClientTest(unittest.TestCase):
+    def test_direct_search_is_cached(self):
+        client = direct_client()
+        with patch.object(client, "_get_html", return_value=SEARCH_HTML) as request:
+            client.search("Телефон")
+            client.search("телефон")
+
+        self.assertEqual(request.call_count, 1)
+
+    def test_keeps_every_identifier(self):
+        item = parse_yandex_search_html(SEARCH_HTML)[0]
+
+        self.assertEqual(item.external_id, "103705469335")
+        self.assertEqual(set(item.alternate_ids), {"103691210179", "1172957405"})
+
+    def test_offer_id_may_precede_osku_id(self):
+        text = '{"offerId":"a","oskuId":111}{"offerId":"b","oskuId":222}'
+
+        self.assertEqual(extract_offer_to_osku(text), {"a": "111", "b": "222"})
+
+    def test_seller_names_from_separate_collections(self):
+        text = (
+            '{"shops":{"186341218":{"id":186341218,"name":"Софт Центр"}}}'
+            '{"entity":"business","id":555,"name":"Бизнес"}'
+            '{"id":777,"name":"Это товар, а не магазин"}'
+        )
+
+        names = extract_seller_names(text)
+
+        self.assertEqual(names[186341218], "Софт Центр")
+        self.assertEqual(names[555], "Бизнес")
+        self.assertNotIn(777, names)
+
+    def test_apify_nested_seller_name(self):
+        rows = [
+            {"oskuId": 1, "seller": {"id": 9, "name": "Вложенный"}},
+            {"oskuId": 2, "merchantName": "Мерчант"},
+        ]
+
+        items = parse_apify_search_items(rows)
+
+        self.assertEqual([item.supplier_name for item in items], ["Вложенный", "Мерчант"])
+
+    def test_captcha_is_retried_with_another_user_agent(self):
+        client = direct_client(retries=1)
+        client.opener = _Opener(CAPTCHA_HTML, SEARCH_HTML)
+        with patch.object(client, "_sleep"):
+            self.assertEqual(len(client.search("телефон")), 2)
+
+        self.assertNotEqual(client.opener.user_agents[0], client.opener.user_agents[1])
+
+    def test_persistent_captcha_fails_after_two_retries(self):
+        client = direct_client(retries=1)
+        client.opener = _Opener(CAPTCHA_HTML, CAPTCHA_HTML, CAPTCHA_HTML)
+        with patch.object(client, "_sleep"), self.assertRaisesRegex(YandexMarketError, "CAPTCHA"):
+            client.search("телефон")
+
+        self.assertEqual(len(client.opener.user_agents), 3)
+
+    def test_failed_second_page_keeps_top_results_as_incomplete(self):
+        class FlakyClient:
+            def search(self, query, page=1):
+                if page > 1:
+                    raise YandexMarketError("CAPTCHA")
+                return parse_yandex_search_html(SEARCH_HTML)
+
+        analysis = analyze_target(ProductTarget(marketplace="ym", external_id="1", search_query="q"), FlakyClient(), 3)
+
+        self.assertTrue(analysis.incomplete)
+        self.assertEqual(len(analysis.top_items), 2)
+        self.assertIsNone(analysis.own_position)
 
 
 class YandexMarketTest(unittest.TestCase):
