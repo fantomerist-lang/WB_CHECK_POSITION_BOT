@@ -106,6 +106,10 @@ def load_position_history(
         where product_id = ?
         """
     params: list[object] = [target.id]
+    if target.external_id or target.nm_id:
+        # Before card IDs were matched strictly, another card of the seller could be
+        # saved as this card's position. Those rows stay in the database, unshown.
+        sql += " and not (own_position is not null and match_reason in ('supplier_id', 'supplier_name'))"
     if check_source:
         sql += " and check_source = ?"
         params.append(check_source)

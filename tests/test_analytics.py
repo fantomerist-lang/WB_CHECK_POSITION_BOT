@@ -16,6 +16,7 @@ from wb_position_bot.analytics import (
     cover_cards,
     cover_pages_note,
     current_week_range,
+    format_all_targets_summary,
     missing_legend_text,
     owner_label_text,
     pdf_page_subtitle,
@@ -173,6 +174,46 @@ class AnalyticsTest(unittest.TestCase):
         points = load_position_history(conn, target, tz, check_source="auto")
 
         self.assertEqual([point.position for point in points], [2, 1])
+
+    def test_hides_positions_found_by_seller_for_records_with_a_card_id(self):
+        tz = ZoneInfo("Europe/Kyiv")
+        conn = connect(":memory:")
+        rows = [
+            (1, "supplier_name"),
+            (2, "supplier_id"),
+            (3, "nm_id"),
+            (None, ""),
+            (5, ""),
+            (7, "external_id"),
+            (None, "supplier_name"),
+        ]
+        by_nm_id = upsert_target(conn, ProductTarget(nm_id=42, search_query="a"))
+        by_external_id = upsert_target(conn, ProductTarget(marketplace="ym", external_id="77", search_query="b"))
+        by_seller = upsert_target(conn, ProductTarget(search_query="c", own_supplier_name="Shop"))
+        for target in (by_nm_id, by_external_id, by_seller):
+            conn.executemany(
+                """
+                insert into position_checks(
+                  product_id, query, checked_at, own_position, match_reason, top_json
+                ) values (?, 'q', ?, ?, ?, '[]')
+                """,
+                [
+                    (target.id, f"2026-05-{20 + day}T09:00:00+00:00", position, reason)
+                    for day, (position, reason) in enumerate(rows)
+                ],
+            )
+        conn.commit()
+
+        for target in (by_nm_id, by_external_id):
+            points = load_position_history(conn, target, tz)
+            self.assertEqual([point.position for point in points], [3, None, 5, 7, None])
+        self.assertEqual(
+            [point.position for point in load_position_history(conn, by_seller, tz)],
+            [position for position, _ in rows],
+        )
+        self.assertIn("Проверок: 5, последняя: не найдена, лучшая: #3", format_all_targets_summary(conn, [by_nm_id], tz))
+        stored = conn.execute("select count(*) from position_checks").fetchone()[0]
+        self.assertEqual(stored, 3 * len(rows))
 
     def test_renders_chart_png(self):
         tz = ZoneInfo("Europe/Kyiv")
