@@ -25,6 +25,12 @@ class YandexMarketError(RuntimeError):
 # Extra attempts after a CAPTCHA page, each with another User-Agent.
 CAPTCHA_RETRIES = 2
 
+# dami_studio answers NOT_SERVED now and then; the same query usually works a bit later.
+NOT_SERVED_RETRIES = 2
+NOT_SERVED_PAUSE_SECONDS = 4.5
+# A retry is a paid run: don't start one the check deadline is about to cut off.
+NOT_SERVED_MIN_RUN_SECONDS = 30.0
+
 
 APIFY_YANDEX_ENDPOINT = (
     "https://api.apify.com/v2/actors/dami_studio~yandex-market-scraper/"
@@ -124,17 +130,50 @@ class YandexMarketClient:
         if query_key in self._apify_cache:
             return self._apify_cache[query_key]
 
-        payload = self._post_apify_json(self._apify_request_body(query))
-        codes = [apify_diagnostic_code(row) for row in payload]
-        items = parse_apify_search_items([row for row, code in zip(payload, codes) if not code])
+        items, codes = self._fetch_apify(query)
         failures = ", ".join(dict.fromkeys(code for code in codes if code and code != "NO_RESULTS"))
         # An empty or blocked run must not be stored as "card not found".
         if not items and (failures or "NO_RESULTS" not in codes):
             raise YandexMarketError(f"Apify не получил выдачу: {failures or 'ни одного товара в ответе'}")
         if failures and len(items) < self.apify_max_items:
             self._partial_reasons[query_key] = failures
+            if "NOT_SERVED" in codes:
+                return items  # not cached: the next record with this query asks again
+        else:
+            self._partial_reasons.pop(query_key, None)
         self._apify_cache[query_key] = items
         return items
+
+    def _fetch_apify(self, query: str) -> tuple[list[SearchResultItem], list[str]]:
+        """Products and row codes of the best answer, asking again after NOT_SERVED."""
+        body = self._apify_request_body(query)
+        best: tuple[list[SearchResultItem], list[str]] | None = None
+        for attempt in range(NOT_SERVED_RETRIES + 1):
+            if attempt:
+                self._sleep(NOT_SERVED_PAUSE_SECONDS)
+            try:
+                payload = self._post_apify_json(body)
+            except YandexMarketError:
+                if best is None:
+                    raise
+                break  # keep what an earlier attempt returned
+            codes = [apify_diagnostic_code(row) for row in payload]
+            items = parse_apify_search_items([row for row, code in zip(payload, codes) if not code])
+            clean = bool(items) and set(codes) <= {"", "NO_RESULTS"}
+            if best is None or clean or len(items) >= len(best[0]):
+                best = (items, codes)
+            if "NOT_SERVED" not in codes or len(items) >= self.apify_max_items:
+                break
+            if not self._has_time_for_retry():
+                break
+        return best
+
+    def _has_time_for_retry(self) -> bool:
+        try:
+            remaining = self._remaining_time()
+        except YandexMarketError:
+            return False
+        return remaining is None or remaining > NOT_SERVED_PAUSE_SECONDS + NOT_SERVED_MIN_RUN_SECONDS
 
     def _apify_request_body(self, query: str) -> dict[str, Any]:
         if "zen-studio" in self.apify_api_url.lower():

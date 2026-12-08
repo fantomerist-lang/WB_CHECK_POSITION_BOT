@@ -257,6 +257,18 @@ class _ApifyOpener:
         return _Response(json.dumps(self.rows, ensure_ascii=False))
 
 
+class _SequenceOpener(_ApifyOpener):
+    """Answers with the next prepared dataset on every request."""
+
+    def __init__(self, *answers):
+        super().__init__(None)
+        self.answers = list(answers)
+
+    def open(self, request, timeout):
+        self.rows = self.answers.pop(0)
+        return super().open(request, timeout)
+
+
 def apify_client(rows, **extra):
     client = YandexMarketClient(apify_api_token="token", apify_max_items=15, **extra)
     client.apify_opener = _ApifyOpener(rows)
@@ -355,6 +367,74 @@ class DamiStudioActorTest(unittest.TestCase):
         self.assertEqual(len(missing.top_items), 1)
         self.assertFalse(found.incomplete)
         self.assertEqual(found.own_position, 1)
+
+
+NOT_SERVED = {"errorCode": "NOT_SERVED"}
+
+
+@patch("wb_position_bot.yandex_market.time.sleep")
+class NotServedRetryTest(unittest.TestCase):
+    def client(self, *answers):
+        client = apify_client([])
+        client.apify_opener = _SequenceOpener(*answers)
+        return client
+
+    def test_empty_answer_is_retried(self, sleep):
+        client = self.client([NOT_SERVED], [DAMI_ROW])
+
+        analysis = analyze_target(ym_target("4641538586"), client, max_pages=1)
+
+        self.assertEqual(analysis.own_position, 1)
+        self.assertEqual(len(client.apify_opener.requests), 2)
+        sleep.assert_called_once_with(4.5)
+
+    def test_truncated_answer_is_retried(self, sleep):
+        client = self.client([DAMI_ROW, NOT_SERVED], [DAMI_ROW, DAMI_SECOND_ROW])
+
+        analysis = analyze_target(ym_target("103201447948"), client, max_pages=1)
+
+        self.assertEqual(analysis.own_position, 2)
+        self.assertFalse(analysis.incomplete)
+        self.assertEqual(client.partial_reason("1с розница"), "")
+
+    def test_gives_up_after_two_retries_and_does_not_cache_the_failure(self, sleep):
+        client = self.client([NOT_SERVED], [NOT_SERVED], [NOT_SERVED], [DAMI_ROW])
+
+        with self.assertRaisesRegex(YandexMarketError, "NOT_SERVED"):
+            client.search("1с розница")
+
+        self.assertEqual(len(client.apify_opener.requests), 3)
+        self.assertEqual(client.search("1с розница")[0].external_id, "4641538586")
+
+    def test_truncated_answer_is_not_cached_and_a_later_success_replaces_it(self, sleep):
+        truncated = [DAMI_ROW, NOT_SERVED]
+        client = self.client(truncated, [NOT_SERVED], [NOT_SERVED], [DAMI_ROW, DAMI_SECOND_ROW])
+
+        first = analyze_target(ym_target("103201447948"), client, max_pages=1)
+        second = analyze_target(ym_target("103201447948"), client, max_pages=1)
+        third = analyze_target(ym_target("103201447948"), client, max_pages=1)
+
+        self.assertTrue(first.incomplete)
+        self.assertEqual(len(first.top_items), 1)  # the longest answer is kept
+        self.assertEqual((second.own_position, third.own_position), (2, 2))
+        self.assertEqual(len(client.apify_opener.requests), 4)
+
+    def test_no_retry_when_the_check_is_almost_out_of_time(self, sleep):
+        client = self.client([DAMI_ROW, NOT_SERVED])
+        client.start_operation(20)
+
+        self.assertEqual(len(client.search("1с розница")), 1)
+
+        self.assertEqual(len(client.apify_opener.requests), 1)
+        sleep.assert_not_called()
+
+    def test_failed_retry_keeps_the_earlier_products(self, sleep):
+        client = self.client([DAMI_ROW, NOT_SERVED], {"error": "boom"})
+
+        analysis = analyze_target(ym_target("1"), client, max_pages=1)
+
+        self.assertTrue(analysis.incomplete)
+        self.assertEqual(len(analysis.top_items), 1)
 
 
 class YandexMarketTest(unittest.TestCase):

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -273,6 +275,7 @@ def render_position_chart(
 ) -> Path:
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    title, subtitle = printable_text(title), printable_text(subtitle)
 
     bg = "#f8fafc"
     ink = "#102033"
@@ -490,12 +493,48 @@ def cover_pages_note(query_count: int, total_checks: int) -> str:
     )
 
 
+def printable_text(text: str) -> str:
+    """Drop emoji and anything the chart font cannot draw (it would show as a box)."""
+    normalized = unicodedata.normalize("NFC", str(text or ""))
+    kept = "".join(" " if char.isspace() else char for char in normalized if char.isspace() or _is_drawable(char))
+    return " ".join(kept.split())
+
+
+@lru_cache(maxsize=4096)
+def _is_drawable(char: str) -> bool:
+    if ord(char) >= 0x1F000:  # emoji planes; the font has a few of them, drop those too
+        return False
+    font = _font(20)
+    mask, missing = font.getmask(char), font.getmask("\U0010fffd")
+    pixels = bytes(mask)
+    # Blank covers invisible joiners and variation selectors.
+    return any(pixels) and (mask.size, pixels) != (missing.size, bytes(missing))
+
+
+def owner_label_text(display_name: str, username: str, chat_id: int) -> str:
+    name = printable_text(display_name)
+    if not name:
+        nick = printable_text(username).lstrip("@")
+        name = f"@{nick}" if nick else ""
+    return f"{name} (chat_id {chat_id})" if name else f"chat_id {chat_id}"
+
+
+def _printable_target(target: ProductTarget) -> ProductTarget:
+    return replace(
+        target,
+        name=printable_text(target.name),
+        search_query=printable_text(target.search_query),
+        own_supplier_name=printable_text(target.own_supplier_name),
+    )
+
+
 def pdf_page_subtitle(period_title: str, item: PositionSeries) -> str:
     parts = [period_title]
     if item.target.id:
         parts.append(f"ID записи: {item.target.id}")
-    if item.owner_label:
-        parts.append(f"владелец: {item.owner_label}")
+    owner = printable_text(item.owner_label)
+    if owner:
+        parts.append(f"владелец: {owner}")
     return " | ".join(parts)
 
 
@@ -578,6 +617,7 @@ def render_week_position_chart(
 ) -> Path:
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    target = _printable_target(target)
 
     bg = "#f8fafc"
     ink = "#102033"
@@ -747,7 +787,7 @@ def _draw_marketplace_legend(
         latest_text = f"последняя {position_label(latest.position)}" if latest else "нет данных"
         suffix_length = len(latest_text) + 3 if include_latest_position else 0
         query_limit = max(label_limit - suffix_length, 8)
-        label = f"{index + 1}. {_ellipsize(item.target.search_query, query_limit)}"
+        label = f"{index + 1}. {_ellipsize(printable_text(item.target.search_query), query_limit)}"
         if include_latest_position:
             label += f" | {latest_text}"
         draw.text((x + 38, y), label, fill=ink, font=legend_font)

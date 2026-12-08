@@ -226,12 +226,19 @@ def get_authorized_user(conn: sqlite3.Connection, chat_id: int) -> sqlite3.Row |
     ).fetchone()
 
 
-def user_labels(conn: sqlite3.Connection) -> dict[int, str]:
-    """Names of every user ever connected (revoked users still own history)."""
+def user_names(conn: sqlite3.Connection) -> dict[int, tuple[str, str]]:
+    """(display_name, username) of every user ever connected (revoked users still own history)."""
     rows = conn.execute("select chat_id, username, display_name from bot_users").fetchall()
     return {
-        int(row["chat_id"]): str(row["display_name"] or row["username"] or row["chat_id"])
+        int(row["chat_id"]): (str(row["display_name"] or ""), str(row["username"] or ""))
         for row in rows
+    }
+
+
+def user_labels(conn: sqlite3.Connection) -> dict[int, str]:
+    return {
+        chat_id: display_name or username or str(chat_id)
+        for chat_id, (display_name, username) in user_names(conn).items()
     }
 
 

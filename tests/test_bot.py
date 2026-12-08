@@ -155,6 +155,16 @@ class ScheduledReportTest(BotTestCase):
         self.assertTrue(any(kind == "document" for kind, _, _ in sent))
 
 
+class OwnerLabelTest(BotTestCase):
+    def test_admin_report_labels_have_no_emoji(self):
+        with closing(connect(self.path)) as conn:
+            authorize_user(conn, MEMBER, username="rinvin", display_name="🔥✨")
+
+            labels = bot.admin_owner_labels(conn, [ProductTarget(owner_chat_id=MEMBER)], ADMIN)
+
+        self.assertEqual(labels, {MEMBER: f"@rinvin (chat_id {MEMBER})"})
+
+
 class SendingTest(BotTestCase):
     async def test_admin_notification_failure_does_not_break_member_command(self):
         context, _ = make_context(self.path, blocked={ADMIN})

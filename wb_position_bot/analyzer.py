@@ -34,11 +34,15 @@ def target_identity_warning(target: ProductTarget) -> str | None:
 
 
 def match_target(item: SearchResultItem, target: ProductTarget) -> tuple[bool, str]:
-    item_ids = {item.external_id, str(item.nm_id or ""), *item.alternate_ids}
-    if target.external_id and target.external_id in item_ids:
-        return True, "external_id"
-    if target.nm_id and item.nm_id == target.nm_id:
-        return True, "nm_id"
+    if target.external_id or target.nm_id:
+        # A known card is matched by its ID only: the same seller (or a similarly
+        # named one) has other cards that must not be reported as this one.
+        item_ids = {item.external_id, str(item.nm_id or ""), *item.alternate_ids}
+        if target.external_id and target.external_id in item_ids:
+            return True, "external_id"
+        if target.nm_id and item.nm_id == target.nm_id:
+            return True, "nm_id"
+        return False, ""
     if target.own_supplier_id and item.supplier_id == target.own_supplier_id:
         return True, "supplier_id"
     if target.own_supplier_name:

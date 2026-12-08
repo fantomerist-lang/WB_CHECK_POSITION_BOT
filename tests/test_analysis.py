@@ -58,6 +58,37 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(analysis.match_reason, "supplier_name")
         self.assertTrue(analysis.warnings)
 
+    def test_card_id_is_not_replaced_by_another_card_of_the_seller(self):
+        target = ProductTarget(
+            nm_id=399568521,
+            external_id="399568521",
+            search_query="test",
+            own_supplier_id=7,
+            own_supplier_name="Кодерлайн",
+        )
+        client = FakeClient(
+            {
+                1: [
+                    item(158563868, "Кодерлайн Софт", supplier_id=7),
+                    item(5, "Other"),
+                    item(399568521, "Кодерлайн", supplier_id=7),
+                ]
+            }
+        )
+
+        analysis = analyze_target(target, client, max_pages=1)
+
+        self.assertEqual(analysis.own_position, 3)
+        self.assertEqual(analysis.own_item.nm_id, 399568521)
+
+    def test_missing_card_id_is_not_found_even_if_the_seller_is_present(self):
+        client = FakeClient({1: [item(158563868, "Кодерлайн", supplier_id=7)]})
+
+        for ids in ({"nm_id": 399568521}, {"external_id": "399568521"}):
+            target = ProductTarget(search_query="test", own_supplier_id=7, own_supplier_name="Кодерлайн", **ids)
+
+            self.assertIsNone(analyze_target(target, client, max_pages=1).own_position)
+
 
 if __name__ == "__main__":
     unittest.main()

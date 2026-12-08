@@ -17,7 +17,9 @@ from wb_position_bot.analytics import (
     cover_pages_note,
     current_week_range,
     missing_legend_text,
+    owner_label_text,
     pdf_page_subtitle,
+    printable_text,
     plural_ru,
     week_status,
     load_position_history,
@@ -91,6 +93,25 @@ class PdfCoverTest(unittest.TestCase):
         item = PositionSeries(ProductTarget(id=7, search_query="q"), [], owner_label="админ")
 
         self.assertEqual(pdf_page_subtitle("Неделя", item), "Неделя | ID записи: 7 | владелец: админ")
+
+
+class PrintableTextTest(unittest.TestCase):
+    def test_emoji_are_removed_from_the_owner_name(self):
+        self.assertEqual(printable_text("🔥Rinvin✨"), "Rinvin")
+        self.assertEqual(owner_label_text("🔥Rinvin✨", "nick", 5), "Rinvin (chat_id 5)")
+        item = PositionSeries(ProductTarget(id=7, search_query="q"), [], owner_label="🔥Rinvin✨ (chat_id 5)")
+
+        self.assertIn("владелец: Rinvin (chat_id 5)", pdf_page_subtitle("Неделя", item))
+
+    def test_falls_back_to_username_then_chat_id(self):
+        self.assertEqual(owner_label_text("🔥 ✨", "rinvin_1", 5), "@rinvin_1 (chat_id 5)")
+        self.assertEqual(owner_label_text("😀\u200d\ufe0f\u2800", "", 5), "chat_id 5")
+
+    def test_ordinary_text_is_kept_and_spaces_are_collapsed(self):
+        self.assertEqual(
+            printable_text("  1С:  Розница №8 🔥 — «база», 5° ★ ₽  "),
+            "1С: Розница №8 — «база», 5° ★ ₽",
+        )
 
 
 class AnalyticsTest(unittest.TestCase):

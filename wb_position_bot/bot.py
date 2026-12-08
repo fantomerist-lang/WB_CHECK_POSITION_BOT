@@ -19,6 +19,7 @@ from .analytics import (
     format_all_targets_summary,
     format_history_summary,
     load_position_history,
+    owner_label_text,
     plural_ru,
     render_marketplace_report_pdf,
     render_position_chart,
@@ -48,6 +49,7 @@ from .db import (
     transfer_targets_between_owners,
     upsert_target,
     user_labels,
+    user_names,
 )
 from .models import ProductTarget
 from .report import format_analysis, format_full_report_messages
@@ -735,12 +737,12 @@ def marketplace_series(
 
 
 def admin_owner_labels(conn, targets: list[ProductTarget], admin_id: int) -> dict[int, str]:
-    names = user_labels(conn)
+    names = user_names(conn)
     return {
         target.owner_chat_id: (
             "админ"
             if target.owner_chat_id in {0, admin_id}
-            else f"{names.get(target.owner_chat_id, 'пользователь')} (chat_id {target.owner_chat_id})"
+            else owner_label_text(*names.get(target.owner_chat_id, ("", "")), target.owner_chat_id)
         )
         for target in targets
     }
