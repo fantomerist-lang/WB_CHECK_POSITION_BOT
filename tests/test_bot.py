@@ -13,7 +13,17 @@ from telegram.error import Forbidden
 
 from wb_position_bot import bot
 from wb_position_bot.config import get_config
-from wb_position_bot.db import authorize_user, connect, get_setting, set_setting, upsert_target
+from wb_position_bot.db import (
+    authorize_user,
+    connect,
+    get_setting,
+    get_target_by_id,
+    set_setting,
+    set_target_active,
+    set_user_target_access,
+    targets_for_user,
+    upsert_target,
+)
 from wb_position_bot.models import ProductTarget, SearchResultItem
 from wb_position_bot.yandex_market import YandexMarketError
 
@@ -197,6 +207,141 @@ class SendingTest(BotTestCase):
 
         self.assertIn("60: [Wildberries]", text)
         self.assertIn("ID 1, 99 — у разных пользователей", text)
+
+
+class UserSetCommandTest(BotTestCase):
+    def make_update(self, chat_id: int):
+        reply_text = AsyncMock()
+        return (
+            SimpleNamespace(
+                effective_chat=SimpleNamespace(id=chat_id),
+                effective_message=SimpleNamespace(reply_text=reply_text),
+                effective_user=SimpleNamespace(full_name=f"User {chat_id}", username=""),
+            ),
+            reply_text,
+        )
+
+    def test_parse_target_id_spec(self):
+        self.assertEqual(bot.parse_target_id_spec(["8", "12,14", "16-18"], [1, 8, 12, 14, 16, 17, 18]), [8, 12, 14, 16, 17, 18])
+        self.assertEqual(bot.parse_target_id_spec(["all"], [3, 1, 2]), [1, 2, 3])
+        self.assertEqual(bot.parse_target_id_spec(["все"], [5, 2]), [2, 5])
+        self.assertEqual(bot.parse_target_id_spec(["clear"], [1, 2, 3]), [])
+        self.assertEqual(bot.parse_target_id_spec(["очистить"], [1, 2]), [])
+        for bad in (["0"], ["10-8"], ["abc"], ["1-600"], []):
+            with self.assertRaises(ValueError):
+                bot.parse_target_id_spec(bad, [1, 2, 3])
+
+    async def test_userset_validates_and_assigns_ranges_and_clear(self):
+        self.add_target(ADMIN, "q1", nm_id=101)
+        self.add_target(ADMIN, "q2", nm_id=102)
+        self.add_target(MEMBER, "q3", nm_id=103)
+        with closing(connect(self.path)) as conn:
+            set_target_active(conn, 2, False)
+
+        context, sent = make_context(self.path, blocked=set())
+
+        # Non-admin denied
+        context.args = [str(MEMBER), "1"]
+        upd, reply = self.make_update(MEMBER)
+        await bot.userset_command(upd, context)
+        self.assertIn("Нет доступа", reply.await_args.args[0])
+
+        # Inactive ID rejected
+        context.args = [str(MEMBER), "1-3"]
+        upd, reply = self.make_update(ADMIN)
+        await bot.userset_command(upd, context)
+        self.assertIn("выключены/удалены: 2", reply.await_args.args[0])
+
+        # Admin chat_id rejected with hint
+        context.args = [str(ADMIN), "1"]
+        upd, reply = self.make_update(ADMIN)
+        await bot.userset_command(upd, context)
+        self.assertIn("clear", reply.await_args.args[0])
+
+        # Valid assignment (IDs 1 and 3)
+        context.args = [str(MEMBER), "1", "3"]
+        upd, reply = self.make_update(ADMIN)
+        await bot.userset_command(upd, context)
+        with closing(connect(self.path)) as conn:
+            self.assertEqual([t.id for t in targets_for_user(conn, MEMBER)], [1, 3])
+        self.assertTrue(any(chat == ADMIN and "Назначено пользователю" in text for _, chat, text in sent))
+        self.assertTrue(any(chat == MEMBER and "обновил ваш список" in text for _, chat, text in sent))
+
+        # /users displays query count
+        context.args = []
+        upd, reply = self.make_update(ADMIN)
+        await bot.users_command(upd, context)
+        self.assertTrue(any(chat == ADMIN and "запросов: 2" in text for _, chat, text in sent))
+
+        # Clear moves owned active target #3 to admin and empties member list
+        context.args = [str(MEMBER), "clear"]
+        upd, reply = self.make_update(ADMIN)
+        await bot.userset_command(upd, context)
+        with closing(connect(self.path)) as conn:
+            self.assertEqual(targets_for_user(conn, MEMBER), [])
+            t3 = get_target_by_id(conn, 3)
+            self.assertTrue(t3.active)
+            self.assertEqual(t3.owner_chat_id, ADMIN)
+
+    async def test_shared_targets_checked_once_and_not_duplicated_for_admin(self):
+        member2 = 4
+        with closing(connect(self.path)) as conn:
+            authorize_user(conn, member2, display_name="Member Two")
+        self.add_target(ADMIN, "shared admin query", nm_id=201)
+        self.add_target(MEMBER, "shared member query", nm_id=202)
+        with closing(connect(self.path)) as conn:
+            set_user_target_access(conn, MEMBER, [1, 2], fallback_owner_chat_id=ADMIN)
+            set_user_target_access(conn, member2, [1, 2], fallback_owner_chat_id=ADMIN)
+
+        context, sent = make_context(self.path, blocked=set())
+        await bot.scheduled_report(context)
+
+        # Only 2 checks total (1 per target, zero duplicate API calls)
+        self.assertEqual(self.auto_checks(), 2)
+
+        # Both members receive both queries and a PDF document
+        for chat in (MEMBER, member2):
+            member_texts = "\n".join(text for kind, target, text in sent if kind == "message" and target == chat)
+            self.assertIn("shared admin query", member_texts)
+            self.assertIn("shared member query", member_texts)
+            self.assertTrue(any(kind == "document" and target == chat for kind, target, _ in sent))
+
+        # Admin receives each query exactly once (no duplicate spam from second member)
+        admin_texts = "\n".join(text for kind, target, text in sent if kind == "message" and target == ADMIN)
+        self.assertEqual(admin_texts.count("Запрос: shared admin query"), 1)
+        self.assertEqual(admin_texts.count("Запрос: shared member query"), 1)
+        self.assertTrue(any(kind == "document" and target == ADMIN for kind, target, _ in sent))
+
+    async def test_member_delete_and_disable_on_shared_target_preserve_other_users(self):
+        self.add_target(ADMIN, "shared query", nm_id=301)
+        with closing(connect(self.path)) as conn:
+            set_user_target_access(conn, MEMBER, [1], fallback_owner_chat_id=ADMIN)
+
+        context, _ = make_context(self.path, blocked=set())
+
+        # Member cannot globally /disable a shared target
+        context.args = ["1"]
+        upd, reply = self.make_update(MEMBER)
+        await bot.disable(upd, context)
+        self.assertIn("общий с другими пользователями", reply.await_args.args[0])
+        with closing(connect(self.path)) as conn:
+            self.assertTrue(get_target_by_id(conn, 1).active)
+
+        # Member /delete unlinks only that member
+        context.args = ["1"]
+        upd, reply = self.make_update(MEMBER)
+        await bot.delete_query(upd, context)
+        self.assertIn("убран из вашего списка", reply.await_args.args[0])
+        with closing(connect(self.path)) as conn:
+            self.assertTrue(get_target_by_id(conn, 1).active)
+            self.assertEqual(targets_for_user(conn, MEMBER), [])
+
+        # Admin /delete still deactivates globally
+        context.args = ["1"]
+        upd, reply = self.make_update(ADMIN)
+        await bot.delete_query(upd, context)
+        with closing(connect(self.path)) as conn:
+            self.assertFalse(get_target_by_id(conn, 1).active)
 
 
 if __name__ == "__main__":
