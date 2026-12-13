@@ -12,7 +12,7 @@ from .models import PositionAnalysis, ProductTarget, normalize_query
 log = logging.getLogger(__name__)
 
 # Bump when migrate() gains a step or normalize_query() changes.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_SECONDS = 30.0
 _migrated_paths: set[str] = set()
 
@@ -108,6 +108,19 @@ def migrate(conn: sqlite3.Connection) -> None:
 
         create index if not exists idx_position_checks_product_checked
           on position_checks(product_id, checked_at);
+
+        create table if not exists user_target_access (
+          chat_id integer not null,
+          target_id integer not null,
+          created_at text not null default current_timestamp,
+          primary key (chat_id, target_id),
+          foreign key (target_id) references tracked_products(id)
+        );
+
+        create index if not exists idx_user_target_access_chat
+          on user_target_access(chat_id);
+        create index if not exists idx_user_target_access_target
+          on user_target_access(target_id);
         """
     )
     ensure_column(conn, "tracked_products", "marketplace", "text not null default 'wb'")
@@ -265,17 +278,197 @@ def claim_unowned_targets(conn: sqlite3.Connection, owner_chat_id: int) -> None:
     conn.commit()
 
 
-def disable_targets_for_owner(conn: sqlite3.Connection, owner_chat_id: int) -> None:
-    conn.execute(
-        """
-        update tracked_products
-        set active = 0,
-            updated_at = current_timestamp
-        where owner_chat_id = ?
-        """,
-        (int(owner_chat_id),),
+def disable_targets_for_owner(
+    conn: sqlite3.Connection,
+    owner_chat_id: int,
+    fallback_owner_chat_id: int | None = None,
+) -> None:
+    """Disable targets used only by owner_chat_id and revoke their shared access.
+
+    If a target is also shared with another active user via user_target_access,
+    keep it active and reassign ownership to another active user (or fallback_owner).
+    """
+    owner = int(owner_chat_id)
+    with conn:
+        conn.execute("delete from user_target_access where chat_id = ?", (owner,))
+        owned_rows = conn.execute(
+            "select id from tracked_products where owner_chat_id = ?",
+            (owner,),
+        ).fetchall()
+        for row in owned_rows:
+            target_id = int(row["id"])
+            other = conn.execute(
+                """
+                select uta.chat_id
+                from user_target_access uta
+                join bot_users bu on bu.chat_id = uta.chat_id and bu.active = 1
+                where uta.target_id = ? and uta.chat_id != ?
+                order by uta.created_at, uta.chat_id
+                limit 1
+                """,
+                (target_id, owner),
+            ).fetchone()
+            if other:
+                new_owner = int(other["chat_id"])
+                _reassign_target_owner_safe(conn, target_id, new_owner)
+                continue
+            conn.execute(
+                """
+                update tracked_products
+                set active = 0,
+                    updated_at = current_timestamp
+                where id = ?
+                """,
+                (target_id,),
+            )
+
+
+def _reassign_target_owner_safe(conn: sqlite3.Connection, target_id: int, new_owner_chat_id: int) -> None:
+    """Reassign owner_chat_id, falling back to shared owner 0 before deactivating on duplicate collision."""
+    for candidate in (int(new_owner_chat_id), 0):
+        try:
+            conn.execute(
+                """
+                update tracked_products
+                set owner_chat_id = ?,
+                    updated_at = current_timestamp
+                where id = ?
+                """,
+                (candidate, int(target_id)),
+            )
+            return
+        except sqlite3.IntegrityError:
+            continue
+    log.warning(
+        "Could not reassign target id=%s to owner=%s or shared owner 0 due to duplicate query; deactivating",
+        target_id,
+        new_owner_chat_id,
     )
-    conn.commit()
+    conn.execute(
+        "update tracked_products set active = 0, updated_at = current_timestamp where id = ?",
+        (int(target_id),),
+    )
+
+
+def targets_for_user(
+    conn: sqlite3.Connection,
+    chat_id: int,
+    include_inactive: bool = False,
+) -> list[ProductTarget]:
+    """Return every target owned by or explicitly assigned to chat_id."""
+    sql = """
+        select distinct tp.*
+        from tracked_products tp
+        left join user_target_access uta
+          on uta.target_id = tp.id and uta.chat_id = ?
+        where (tp.owner_chat_id = ? or uta.chat_id is not null)
+    """
+    params: list[object] = [int(chat_id), int(chat_id)]
+    if not include_inactive:
+        sql += " and tp.active = 1"
+    sql += " order by tp.id"
+    return [row_to_target(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def user_has_target_access(conn: sqlite3.Connection, chat_id: int, target: ProductTarget) -> bool:
+    if target.owner_chat_id == int(chat_id):
+        return True
+    if not target.id:
+        return False
+    row = conn.execute(
+        "select 1 from user_target_access where chat_id = ? and target_id = ?",
+        (int(chat_id), int(target.id)),
+    ).fetchone()
+    return row is not None
+
+
+def target_shared_with_others(
+    conn: sqlite3.Connection,
+    target: ProductTarget,
+    exclude_chat_id: int,
+) -> bool:
+    """True when another user (or admin) also owns or is subscribed to this target."""
+    if not target.id:
+        return False
+    excluded = int(exclude_chat_id)
+    if target.owner_chat_id not in {0, excluded}:
+        return True
+    row = conn.execute(
+        """
+        select 1
+        from user_target_access uta
+        join bot_users bu on bu.chat_id = uta.chat_id and bu.active = 1
+        where uta.target_id = ? and uta.chat_id != ?
+        limit 1
+        """,
+        (int(target.id), excluded),
+    ).fetchone()
+    return row is not None
+
+
+def set_user_target_access(
+    conn: sqlite3.Connection,
+    chat_id: int,
+    target_ids: list[int],
+    fallback_owner_chat_id: int,
+) -> list[int]:
+    """Replace chat_id's accessible target list without duplicating tracked_products rows.
+
+    Any targets previously owned by chat_id that are omitted from target_ids are
+    reassigned to fallback_owner_chat_id (keeping them active and preserving history).
+    """
+    member = int(chat_id)
+    fallback = int(fallback_owner_chat_id)
+    ordered_ids = sorted({int(tid) for tid in target_ids})
+    wanted = set(ordered_ids)
+
+    with conn:
+        conn.execute("delete from user_target_access where chat_id = ?", (member,))
+        owned_rows = conn.execute(
+            "select id from tracked_products where owner_chat_id = ? and active = 1",
+            (member,),
+        ).fetchall()
+        for row in owned_rows:
+            tid = int(row["id"])
+            if tid not in wanted:
+                _reassign_target_owner_safe(conn, tid, fallback)
+        if ordered_ids:
+            conn.executemany(
+                "insert or ignore into user_target_access(chat_id, target_id) values (?, ?)",
+                [(member, tid) for tid in ordered_ids],
+            )
+    return ordered_ids
+
+
+def remove_user_target_access(
+    conn: sqlite3.Connection,
+    chat_id: int,
+    target_id: int,
+    fallback_owner_chat_id: int,
+) -> None:
+    """Remove a single target from chat_id without disabling it for other users."""
+    member = int(chat_id)
+    tid = int(target_id)
+    with conn:
+        conn.execute(
+            "delete from user_target_access where chat_id = ? and target_id = ?",
+            (member, tid),
+        )
+        row = conn.execute("select owner_chat_id from tracked_products where id = ?", (tid,)).fetchone()
+        if row and int(row["owner_chat_id"] or 0) == member:
+            other = conn.execute(
+                """
+                select uta.chat_id
+                from user_target_access uta
+                join bot_users bu on bu.chat_id = uta.chat_id and bu.active = 1
+                where uta.target_id = ? and uta.chat_id != ?
+                order by uta.created_at, uta.chat_id
+                limit 1
+                """,
+                (tid, member),
+            ).fetchone()
+            new_owner = int(other["chat_id"]) if other else int(fallback_owner_chat_id)
+            _reassign_target_owner_safe(conn, tid, new_owner)
 
 
 def transfer_targets_between_owners(
@@ -306,6 +499,11 @@ def transfer_targets_between_owners(
             """,
             (destination, source),
         )
+        conn.execute(
+            "update or ignore user_target_access set chat_id = ? where chat_id = ?",
+            (destination, source),
+        )
+        conn.execute("delete from user_target_access where chat_id = ?", (source,))
     return int(cursor.rowcount)
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import re
 import secrets
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -42,12 +43,17 @@ from .db import (
     get_authorized_user,
     get_target_by_id,
     get_setting,
+    remove_user_target_access,
     revoke_user,
     save_position_check,
     set_target_active,
     set_setting,
+    set_user_target_access,
+    target_shared_with_others,
+    targets_for_user,
     transfer_targets_between_owners,
     upsert_target,
+    user_has_target_access,
     user_labels,
     user_names,
 )
@@ -59,6 +65,7 @@ from .yandex_market import YandexMarketClient, YandexMarketError
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 # Telegram rejects messages over 4096 characters.
@@ -214,6 +221,7 @@ HELP_TEXT = """КАК РАБОТАЕТ БОТ
 ДОСТУП
 /invite — создать бессрочное приглашение для нового пользователя (только владелец)
 /users — показать подключенных пользователей (только владелец)
+/userset CHAT_ID ID1 ID2 ... — назначить пользователю список ID запросов, диапазон 8-27, all или clear (только владелец)
 /transferuser СТАРЫЙ_CHAT_ID НОВЫЙ_CHAT_ID — перенести все запросы пользователя (только владелец)
 /removeuser CHAT_ID — закрыть доступ пользователя (только владелец)
 
@@ -309,13 +317,155 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lines = [f"Владелец: chat_id {admin_id}"]
     with closing(connect(db_path(context))) as conn:
         users = active_authorized_users(conn)
+        counts = {
+            int(user["chat_id"]): len(targets_for_user(conn, int(user["chat_id"])))
+            for user in users
+        }
     if not users:
         lines.append("Подключенных пользователей нет")
     for user in users:
+        member_id = int(user["chat_id"])
         label = str(user["display_name"] or user["username"] or "без имени")
         username = f"@{user['username']}" if user["username"] else "без username"
-        lines.append(f"Пользователь: {label}, {username}, chat_id {user['chat_id']}")
+        lines.append(
+            f"Пользователь: {label}, {username}, chat_id {member_id} | запросов: {counts.get(member_id, 0)}"
+        )
     await safe_send_message(context, update.effective_chat.id, "\n".join(lines))
+
+
+def parse_target_id_spec(raw_args: list[str], all_active_ids: list[int]) -> list[int]:
+    """Parse /userset target ID specification: numbers, commas, ranges (8-27), all, or clear."""
+    joined = " ".join(str(part or "") for part in raw_args).strip()
+    if not joined:
+        raise ValueError("Укажи ID запросов, диапазон (например 8-27), all или clear.")
+    lowered = joined.casefold()
+    if lowered in {"all", "все", "всё"}:
+        return sorted({int(tid) for tid in all_active_ids})
+    if lowered in {"clear", "none", "очистить", "-"}:
+        return []
+
+    tokens = [token for token in re.split(r"[\s,;]+", joined) if token]
+    result: set[int] = set()
+    for token in tokens:
+        if "-" in token:
+            parts = token.split("-")
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise ValueError(f"Неверный диапазон ID: {token!r}. Пример: 8-27")
+            start, end = int(parts[0]), int(parts[1])
+            if start <= 0 or end < start:
+                raise ValueError(f"Неверный диапазон ID: {token!r}. Начало должно быть меньше или равно концу.")
+            if end - start > 500:
+                raise ValueError(f"Слишком большой диапазон ID: {token!r}.")
+            result.update(range(start, end + 1))
+        elif token.isdigit() and int(token) > 0:
+            result.add(int(token))
+        else:
+            raise ValueError(f"Неверный ID: {token!r}. Используй числа, диапазоны (8-27), all или clear.")
+    return sorted(result)
+
+
+async def userset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await ensure_admin(update, context):
+        return
+    args = context.args or []
+    if len(args) < 2:
+        await update.effective_message.reply_text(
+            "Формат: /userset CHAT_ID ID1 ID2 ...\n\n"
+            "Примеры:\n"
+            "• /userset 1277970485 8 12 16 28-32\n"
+            "• /userset 1277970485 8-27\n"
+            "• /userset 1277970485 all — назначить все активные запросы\n"
+            "• /userset 1277970485 clear — убрать все запросы у пользователя\n\n"
+            "CHAT_ID берётся из /users, ID запросов — из /list."
+        )
+        return
+    try:
+        member_id = int(args[0])
+    except ValueError:
+        await update.effective_message.reply_text("CHAT_ID должен быть числом. Узнать его можно через /users.")
+        return
+
+    admin_id = configured_admin_chat_id(context)
+    if admin_id and member_id == admin_id:
+        await update.effective_message.reply_text(
+            "Владелец и так видит все активные запросы и получает общие отчёты.\n"
+            "Чтобы забрать запросы пользователя себе, выполни /userset CHAT_ID clear — его запросы перейдут владельцу и останутся активными."
+        )
+        return
+
+    with closing(connect(db_path(context))) as conn:
+        user_row = get_authorized_user(conn, member_id)
+        if not user_row:
+            await update.effective_message.reply_text(
+                "Пользователь не найден среди подключенных. Сначала отправь ему /invite и дождись /start КОД."
+            )
+            return
+
+        all_targets = active_targets(conn, include_inactive=True)
+        by_id = {target.id: target for target in all_targets if target.id is not None}
+        active_ids = [target.id for target in all_targets if target.active and target.id is not None]
+
+        try:
+            wanted_ids = parse_target_id_spec(args[1:], active_ids)
+        except ValueError as error:
+            await update.effective_message.reply_text(str(error))
+            return
+
+        missing = [tid for tid in wanted_ids if tid not in by_id]
+        if missing:
+            missing_text = ", ".join(str(tid) for tid in missing[:20])
+            await update.effective_message.reply_text(
+                f"Не найдены ID в базе: {missing_text}. Проверь актуальные ID через /list."
+            )
+            return
+
+        inactive = [tid for tid in wanted_ids if not by_id[tid].active]
+        if inactive:
+            inactive_text = ", ".join(str(tid) for tid in inactive[:20])
+            await update.effective_message.reply_text(
+                f"Эти ID сейчас выключены/удалены: {inactive_text}.\n"
+                "Убери их из списка или сначала включи через /enable ID."
+            )
+            return
+
+        assigned_ids = set_user_target_access(
+            conn,
+            member_id,
+            wanted_ids,
+            fallback_owner_chat_id=admin_id or update.effective_chat.id,
+        )
+        label = str(user_row["display_name"] or user_row["username"] or member_id)
+
+    if not assigned_ids:
+        await update.effective_message.reply_text(
+            f"У пользователя {label} (chat_id {member_id}) очищен список отслеживаемых запросов.\n"
+            "Все записи остались активными у владельца, история сохранена."
+        )
+        await try_send_message(
+            context,
+            member_id,
+            "Владелец очистил ваш список отслеживаемых запросов.",
+        )
+        return
+
+    wb_count = sum(1 for tid in assigned_ids if by_id[tid].marketplace == "wb")
+    ym_count = sum(1 for tid in assigned_ids if by_id[tid].marketplace == "ym")
+    ids_preview = ", ".join(str(tid) for tid in assigned_ids)
+    await safe_send_message(
+        context,
+        update.effective_chat.id,
+        f"Назначено пользователю {label} (chat_id {member_id}): {len(assigned_ids)} "
+        f"{plural_ru(len(assigned_ids), 'запрос', 'запроса', 'запросов')} "
+        f"(WB: {wb_count}, Яндекс Маркет: {ym_count}).\n"
+        f"ID: {ids_preview}\n\n"
+        "Дубли не создаются, история и графики уже доступны пользователю, а автоотчёты и PDF будут приходить по этому списку.",
+    )
+    await try_send_message(
+        context,
+        member_id,
+        f"Владелец обновил ваш список отслеживаемых запросов ({len(assigned_ids)} шт.: WB {wb_count}, Яндекс Маркет {ym_count}).\n"
+        "Они уже доступны в /list, /weekwb, /weekym и будут приходить в ежедневных автоотчётах.",
+    )
 
 
 async def remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -338,7 +488,7 @@ async def remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.effective_message.reply_text("Активный пользователь с таким CHAT_ID не найден.")
         return
     await update.effective_message.reply_text(
-        f"Доступ пользователя {chat_id} закрыт. Его запросы остановлены, история сохранена."
+        f"Доступ пользователя {chat_id} закрыт. Его личные запросы остановлены, общие запросы и история сохранены."
     )
     await try_send_message(context, chat_id, "Владелец закрыл доступ к боту.")
 
@@ -438,12 +588,15 @@ def visible_targets_for_chat(
     chat_id: int,
     include_inactive: bool = False,
 ) -> list[ProductTarget]:
-    owner_chat_id = None if is_admin_chat(context, chat_id) else chat_id
-    return active_targets(conn, include_inactive=include_inactive, owner_chat_id=owner_chat_id)
+    if is_admin_chat(context, chat_id):
+        return active_targets(conn, include_inactive=include_inactive)
+    return targets_for_user(conn, chat_id, include_inactive=include_inactive)
 
 
-def can_access_target(context: ContextTypes.DEFAULT_TYPE, chat_id: int, target: ProductTarget) -> bool:
-    return is_admin_chat(context, chat_id) or target.owner_chat_id == int(chat_id)
+def can_access_target(context: ContextTypes.DEFAULT_TYPE, conn, chat_id: int, target: ProductTarget) -> bool:
+    if is_admin_chat(context, chat_id):
+        return True
+    return user_has_target_access(conn, chat_id, target)
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -575,12 +728,23 @@ async def set_active_command(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await update.effective_message.reply_text("ID должен быть числом.")
         return
 
+    chat_id = update.effective_chat.id
     with closing(connect(db_path(context))) as conn:
-        target = target_by_number(context, conn, update.effective_chat.id, value)
-        saved = set_target_active(conn, target.id, active) if target and target.id else None
-    if not target or not target.id:
-        await update.effective_message.reply_text("Карточка не найдена в базе.")
-        return
+        target = target_by_number(context, conn, chat_id, value)
+        if not target or not target.id:
+            await update.effective_message.reply_text("Карточка не найдена в базе.")
+            return
+        if not is_admin_chat(context, chat_id) and target_shared_with_others(conn, target, chat_id):
+            hint = (
+                f" Чтобы убрать запрос только из своего списка, отправь /delete {target.id}."
+                if not active
+                else ""
+            )
+            await update.effective_message.reply_text(
+                f"Запрос {target.id} общий с другими пользователями — включать и выключать его глобально может только владелец.{hint}"
+            )
+            return
+        saved = set_target_active(conn, target.id, active)
 
     status = "включена" if active else "выключена"
     await update.effective_message.reply_text(f"Запись {saved.id if saved else target.id} {status}: {target.search_query}")
@@ -607,13 +771,26 @@ async def delete_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.effective_message.reply_text("ID должен быть числом.")
         return
 
+    chat_id = update.effective_chat.id
+    admin_id = configured_admin_chat_id(context)
+    unlinked_only = False
     with closing(connect(db_path(context))) as conn:
         target = get_target_by_id(conn, target_id)
-        allowed = bool(target) and can_access_target(context, update.effective_chat.id, target)
+        allowed = bool(target) and can_access_target(context, conn, chat_id, target)
         if allowed and target.active:
-            set_target_active(conn, target_id, False)
+            if not is_admin_chat(context, chat_id) and target_shared_with_others(conn, target, chat_id):
+                remove_user_target_access(conn, chat_id, target_id, fallback_owner_chat_id=admin_id or 0)
+                unlinked_only = True
+            else:
+                set_target_active(conn, target_id, False)
     if not allowed:
         await update.effective_message.reply_text("Запрос с таким id не найден в базе.")
+        return
+    if unlinked_only:
+        await update.effective_message.reply_text(
+            f"Запрос убран из вашего списка: {target.search_query}\n"
+            "У остальных пользователей отслеживание и история сохранены."
+        )
         return
     if not target.active:
         await update.effective_message.reply_text(
@@ -1052,36 +1229,61 @@ async def run_auto_report(context: ContextTypes.DEFAULT_TYPE, admin_id: int) -> 
             return
         analyses, failures = await check_targets(context, conn, targets, check_source="auto")
         users = [user for user in active_authorized_users(conn) if int(user["chat_id"]) != admin_id]
+        member_target_ids: dict[int, set[int]] = {
+            int(user["chat_id"]): {
+                target.id for target in targets_for_user(conn, int(user["chat_id"])) if target.id is not None
+            }
+            for user in users
+        }
 
-    analyses_by_owner: dict[int, list] = {}
-    for analysis in analyses:
-        analyses_by_owner.setdefault(analysis.target.owner_chat_id or admin_id, []).append(analysis)
-
-    for message in format_full_report_messages(analyses_by_owner.get(admin_id, [])):
+    sent_to_admin: set[int] = set()
+    admin_own_analyses = [
+        analysis for analysis in analyses if (analysis.target.owner_chat_id or admin_id) == admin_id
+    ]
+    for message in format_full_report_messages(admin_own_analyses):
         await try_send_message(context, admin_id, message)
+    sent_to_admin.update(analysis.target.id for analysis in admin_own_analyses if analysis.target.id is not None)
 
     for user in users:
         member_id = int(user["chat_id"])
-        messages = format_full_report_messages(analyses_by_owner.get(member_id, []))
-        if messages:
+        allowed_ids = member_target_ids.get(member_id, set())
+        member_analyses = [analysis for analysis in analyses if analysis.target.id in allowed_ids]
+        member_messages = format_full_report_messages(member_analyses)
+        for message in member_messages:
+            await try_send_message(context, member_id, message)
+
+        admin_new_analyses = [
+            analysis
+            for analysis in member_analyses
+            if analysis.target.id is not None and analysis.target.id not in sent_to_admin
+        ]
+        if admin_new_analyses:
             label = str(user["display_name"] or user["username"] or member_id)
             await try_send_message(context, admin_id, f"Автоотчет пользователя {label} (chat_id {member_id}):")
-        for message in messages:
-            await try_send_message(context, admin_id, message)
-            await try_send_message(context, member_id, message)
+            for message in format_full_report_messages(admin_new_analyses):
+                await try_send_message(context, admin_id, message)
+            sent_to_admin.update(analysis.target.id for analysis in admin_new_analyses if analysis.target.id is not None)
+
+    remaining_for_admin = [
+        analysis for analysis in analyses if analysis.target.id is not None and analysis.target.id not in sent_to_admin
+    ]
+    for message in format_full_report_messages(remaining_for_admin):
+        await try_send_message(context, admin_id, message)
 
     if failures:
         await try_send_message(context, admin_id, format_check_failures(failures))
     for user in users:
         member_id = int(user["chat_id"])
-        own = [failure for failure in failures if failure.target.owner_chat_id == member_id]
+        allowed_ids = member_target_ids.get(member_id, set())
+        own = [failure for failure in failures if failure.target.id in allowed_ids]
         if own:
             await try_send_message(context, member_id, format_check_failures(own))
 
     await try_send_overviews(context, admin_id)
     for user in users:
         member_id = int(user["chat_id"])
-        if analyses_by_owner.get(member_id):
+        allowed_ids = member_target_ids.get(member_id, set())
+        if any(analysis.target.id in allowed_ids for analysis in analyses):
             await try_send_overviews(context, member_id)
 
 
@@ -1256,6 +1458,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("invite", invite_user))
     app.add_handler(CommandHandler("users", users_command))
+    app.add_handler(CommandHandler(["userset", "user_set"], userset_command))
     app.add_handler(CommandHandler("transferuser", transfer_user))
     app.add_handler(CommandHandler("removeuser", remove_user))
     app.add_handler(CommandHandler("status", status))
